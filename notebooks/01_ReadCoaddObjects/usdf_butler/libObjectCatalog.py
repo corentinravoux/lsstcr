@@ -79,8 +79,11 @@ def find_field_patches(butler, ra_deg: float, dec_deg: float, radius_deg: float)
         where="patch.region OVERLAPS :region",
         bind={"region": region},
     )
+    # Read tract/patch from each record's dataId mapping rather than from
+    # attributes: the patch DimensionRecord does not expose a plain ``.patch``
+    # attribute, but its dataId always carries {skymap, tract, patch}.
     patches = sorted(
-        ({"tract": r.tract, "patch": r.patch} for r in patch_recs),
+        ({"tract": r.dataId["tract"], "patch": r.dataId["patch"]} for r in patch_recs),
         key=lambda d: (d["tract"], d["patch"]),
     )
     tracts = sorted({d["tract"] for d in patches})
