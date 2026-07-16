@@ -1,0 +1,394 @@
+#!/usr/bin/env python
+"""
+libObjectCatalog.py
+===================
+Reusable engine behind ``01_ExtractObjectMagnitudes.ipynb``.
+
+Reads the LSST coadd ``object`` catalogue (the measurement catalogue produced by
+running detection + measurement on the ``deep_coadd`` images) for one field on a
+Gen3 Butler repository, and turns the per-band calibrated fluxes into AB
+magnitudes and errors for *every* magnitude calculator present in the schema
+(PSF, cModel, Kron, GaaP, Sersic, aperture, calib, ...).
+
+Design notes
+------------
+- Nothing about the flux calculators is hard-coded: the available algorithms are
+  discovered from the schema at runtime, so the code survives DP2 schema drift.
+- Object fluxes in the ``object`` table are already photometrically calibrated and
+  stored in nanojansky (nJy); the AB magnitude is therefore a direct conversion
+  and no ``PhotoCalib`` lookup is needed.
+- Only the columns actually needed are pulled from the Butler
+  (``parameters={"columns": ...}``) to keep the memory footprint small on the RSP.
+
+Author: Corentin Ravoux (with Claude Code)
+Created: 2026-07-16
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+
+import numpy as np
+import pandas as pd
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s  %(levelname)-8s  %(message)s",
+    datefmt="%H:%M:%S",
+)
+log = logging.getLogger("libObjectCatalog")
+
+# AB magnitude zero-point for fluxes expressed in nanojansky:
+#   m_AB = -2.5 * log10(f_nJy) + 31.4
+AB_ZP_NJY = 31.4
+
+# Columns that identify / position an object and must always be carried through.
+ID_COLUMNS = ["objectId", "coord_ra", "coord_dec", "tract", "patch"]
+
+# Column used to select deblended, non-duplicated primary detections.
+PRIMARY_FLAG = "detect_isPrimary"
+
+
+# ---------------------------------------------------------------------------
+# Geometry: which tracts / patches cover the requested field
+# ---------------------------------------------------------------------------
+def find_field_patches(butler, ra_deg: float, dec_deg: float, radius_deg: float) -> list[dict]:
+    """Return the ``{tract, patch}`` data-ids whose region overlaps a cone.
+
+    Parameters
+    ----------
+    butler : lsst.daf.butler.Butler
+        An initialised Butler (collections already set).
+    ra_deg, dec_deg : float
+        Cone centre, ICRS degrees.
+    radius_deg : float
+        Cone radius in degrees.
+
+    Returns
+    -------
+    list of dict
+        One ``{"tract": int, "patch": int}`` per overlapping patch, sorted.
+    """
+    import lsst.sphgeom as sphgeom
+
+    region = sphgeom.Region.from_ivoa_pos(f"CIRCLE {ra_deg} {dec_deg} {radius_deg}")
+    patch_recs = butler.query_dimension_records(
+        "patch",
+        where="patch.region OVERLAPS :region",
+        bind={"region": region},
+    )
+    patches = sorted(
+        ({"tract": r.tract, "patch": r.patch} for r in patch_recs),
+        key=lambda d: (d["tract"], d["patch"]),
+    )
+    tracts = sorted({d["tract"] for d in patches})
+    log.info(
+        "Field cone (%.4f, %+.4f, r=%.2f deg): %d patches across %d tract(s) %s",
+        ra_deg,
+        dec_deg,
+        radius_deg,
+        len(patches),
+        len(tracts),
+        tracts,
+    )
+    return patches
+
+
+# ---------------------------------------------------------------------------
+# Schema probe: discover the available magnitude calculators
+# ---------------------------------------------------------------------------
+# A flux column looks like "<band>_<algo>Flux"; its error is "<band>_<algo>FluxErr"
+# and (optionally) a quality flag "<band>_<algo>Flux_flag".
+_FLUX_RE = re.compile(r"^(?P<band>[a-zA-Z]+)_(?P<algo>.+)Flux$")
+
+
+def discover_calculators(columns: list[str], bands: list[str]) -> list[str]:
+    """Return the sorted list of flux algorithms present for the requested bands.
+
+    An algorithm is kept only if, for at least one requested band, both the flux
+    and its error column exist.
+    """
+    colset = set(columns)
+    algos: set[str] = set()
+    for col in columns:
+        m = _FLUX_RE.match(col)
+        if not m or m.group("band") not in bands:
+            continue
+        algo = m.group("algo")
+        if f"{m.group('band')}_{algo}FluxErr" in colset:
+            algos.add(algo)
+    return sorted(algos)
+
+
+def probe_object_schema(butler, patch_dataid: dict, skymap: str, bands: list[str]) -> tuple[list[str], list[str]]:
+    """Load one ``object`` table and inspect its schema.
+
+    Returns
+    -------
+    calculators : list of str
+        Flux algorithms available for the requested bands (e.g.
+        ``["cModel", "gaap1p0", "kron", "psf", "sersic", ...]``).
+    load_columns : list of str
+        The exact subset of columns to pull from the Butler: the id/position
+        columns, the primary flag, and every ``<band>_<algo>Flux``,
+        ``<band>_<algo>FluxErr`` and ``<band>_<algo>Flux_flag`` present.
+
+    Raises
+    ------
+    RuntimeError
+        If the ``object`` table exposes no per-band flux columns at all (in which
+        case magnitudes cannot be derived from this dataset).
+    """
+    dataid = {"skymap": skymap, **patch_dataid}
+    df = butler.get("object", dataId=dataid)
+    if not isinstance(df, pd.DataFrame):
+        df = df.to_pandas()
+    all_cols = list(df.columns)
+
+    calculators = discover_calculators(all_cols, bands)
+    if not calculators:
+        raise RuntimeError(
+            "No '<band>_<algo>Flux' columns found in the 'object' table for "
+            f"dataId={dataid}. Magnitudes cannot be derived from this dataset. "
+            f"First 30 columns available: {all_cols[:30]}"
+        )
+
+    colset = set(all_cols)
+    load_columns: list[str] = [c for c in ID_COLUMNS if c in colset]
+    if PRIMARY_FLAG in colset:
+        load_columns.append(PRIMARY_FLAG)
+    for band in bands:
+        for algo in calculators:
+            for suffix in ("Flux", "FluxErr", "Flux_flag"):
+                col = f"{band}_{algo}{suffix}"
+                if col in colset:
+                    load_columns.append(col)
+
+    log.info("Schema probe: %d calculators found: %s", len(calculators), calculators)
+    log.info(
+        "Schema probe: %d columns will be loaded (of %d total in the table)",
+        len(load_columns),
+        len(all_cols),
+    )
+    del df
+    return calculators, load_columns
+
+
+# ---------------------------------------------------------------------------
+# Load the object catalogue for the field
+# ---------------------------------------------------------------------------
+def load_objects(
+    butler,
+    patches: list[dict],
+    skymap: str,
+    load_columns: list[str],
+    primary_only: bool = True,
+) -> pd.DataFrame:
+    """Concatenate the ``object`` tables for every patch of the field.
+
+    Only ``load_columns`` are pulled from the Butler to limit memory use. When
+    ``primary_only`` and the ``detect_isPrimary`` column is present, non-primary
+    rows (duplicate detections across tract/patch boundaries and pre-deblend
+    parents) are dropped.
+    """
+    frames: list[pd.DataFrame] = []
+    n_total = 0
+    for i, patch in enumerate(patches):
+        dataid = {"skymap": skymap, **patch}
+        try:
+            df = butler.get("object", dataId=dataid, parameters={"columns": load_columns})
+        except Exception as exc:  # noqa: BLE001 - report and skip missing patches
+            log.warning("  patch %s: could not load object table: %s", patch, exc)
+            continue
+        if not isinstance(df, pd.DataFrame):
+            df = df.to_pandas()
+        n_total += len(df)
+        if primary_only and PRIMARY_FLAG in df.columns:
+            df = df[df[PRIMARY_FLAG]].copy()
+        frames.append(df)
+        if i % 10 == 0 or i == len(patches) - 1:
+            log.info("  loaded patch %d/%d  (tract=%s patch=%s, %d rows)", i + 1, len(patches), patch["tract"], patch["patch"], len(df))
+
+    if not frames:
+        raise RuntimeError("No object tables could be loaded for any patch of the field.")
+
+    cat = pd.concat(frames, ignore_index=True)
+    log.info(
+        "Loaded %d objects (%d before primary cut) across %d patches",
+        len(cat),
+        n_total,
+        len(frames),
+    )
+    return cat
+
+
+# ---------------------------------------------------------------------------
+# Flux -> AB magnitude
+# ---------------------------------------------------------------------------
+def flux_to_mag(flux_njy: np.ndarray, flux_err_njy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Convert nanojansky flux + error to AB magnitude + error.
+
+    Non-positive or non-finite fluxes yield NaN magnitudes (and NaN errors).
+    ``magErr = (2.5 / ln 10) * fluxErr / flux``.
+    """
+    flux = np.asarray(flux_njy, dtype=float)
+    ferr = np.asarray(flux_err_njy, dtype=float)
+
+    good = np.isfinite(flux) & (flux > 0)
+    mag = np.full(flux.shape, np.nan)
+    mag[good] = -2.5 * np.log10(flux[good]) + AB_ZP_NJY
+
+    magerr = np.full(flux.shape, np.nan)
+    good_err = good & np.isfinite(ferr)
+    magerr[good_err] = (2.5 / np.log(10.0)) * ferr[good_err] / flux[good_err]
+    return mag, magerr
+
+
+def fluxes_to_mags(df: pd.DataFrame, calculators: list[str], bands: list[str]) -> pd.DataFrame:
+    """Add ``{band}_{algo}_mag`` and ``{band}_{algo}_magErr`` columns in place.
+
+    Only (band, algo) pairs whose flux + error columns are present are converted.
+    Returns the same dataframe for convenience.
+    """
+    n_added = 0
+    for band in bands:
+        for algo in calculators:
+            fcol = f"{band}_{algo}Flux"
+            ecol = f"{band}_{algo}FluxErr"
+            if fcol not in df.columns or ecol not in df.columns:
+                continue
+            mag, magerr = flux_to_mag(df[fcol].to_numpy(), df[ecol].to_numpy())
+            df[f"{band}_{algo}_mag"] = mag
+            df[f"{band}_{algo}_magErr"] = magerr
+            n_added += 1
+    log.info("Converted %d (band, calculator) flux pairs to magnitudes", n_added)
+    return df
+
+
+# ---------------------------------------------------------------------------
+# Assemble the final wide catalogue
+# ---------------------------------------------------------------------------
+def build_catalog(df: pd.DataFrame, calculators: list[str], bands: list[str]) -> pd.DataFrame:
+    """Order the columns as id/position, then per (band, algo) mag/err + raw flux.
+
+    The output keeps everything (magnitudes, errors, raw fluxes, flags) but in a
+    predictable, human-readable column order.
+    """
+    ordered: list[str] = [c for c in ID_COLUMNS if c in df.columns]
+    for band in bands:
+        for algo in calculators:
+            for suffix in ("_mag", "_magErr", "Flux", "FluxErr", "Flux_flag"):
+                col = f"{band}_{algo}{suffix}"
+                if col in df.columns:
+                    ordered.append(col)
+    # keep any remaining carried columns (e.g. the primary flag) at the end
+    ordered += [c for c in df.columns if c not in ordered]
+    return df[ordered]
+
+
+# ---------------------------------------------------------------------------
+# Save
+# ---------------------------------------------------------------------------
+def save_catalog(df: pd.DataFrame, out_dir: str, field: str) -> dict[str, str]:
+    """Write the catalogue to parquet + csv. Returns the paths written."""
+    os.makedirs(out_dir, exist_ok=True)
+    safe_field = re.sub(r"[^\w\-]", "_", field)
+    base = os.path.join(out_dir, f"objectcat_{safe_field}")
+    paths = {"parquet": base + ".parquet", "csv": base + ".csv"}
+    df.to_parquet(paths["parquet"], index=False)
+    df.to_csv(paths["csv"], index=False)
+    log.info("Saved catalogue: %d objects x %d columns", len(df), len(df.columns))
+    for kind, path in paths.items():
+        log.info("  -> %-7s %s", kind, path)
+    return paths
+
+
+# ---------------------------------------------------------------------------
+# Diagnostics (catalogue-derived only, no images)
+# ---------------------------------------------------------------------------
+def make_diagnostics(
+    df: pd.DataFrame,
+    calculators: list[str],
+    bands: list[str],
+    out_dir: str,
+    field: str,
+    ref_algo: str = "psf",
+) -> None:
+    """Save a few catalogue-derived diagnostic figures.
+
+    Uses ``ref_algo`` (default 'psf') for the summary panels, falling back to the
+    first available calculator if 'psf' is not present.
+    """
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    os.makedirs(out_dir, exist_ok=True)
+    safe_field = re.sub(r"[^\w\-]", "_", field)
+    algo = ref_algo if ref_algo in calculators else calculators[0]
+
+    band_colors = {"u": "purple", "g": "blue", "r": "green", "i": "orange", "z": "red", "y": "brown"}
+
+    def _save(fig, name):
+        for ext in ("pdf", "png"):
+            fig.savefig(os.path.join(out_dir, f"{name}_{safe_field}.{ext}"), bbox_inches="tight")
+        plt.close(fig)
+
+    # 1. Magnitude histograms per band, for the reference calculator.
+    fig, ax = plt.subplots(figsize=(7, 5))
+    for band in bands:
+        col = f"{band}_{algo}_mag"
+        if col not in df.columns:
+            continue
+        vals = df[col].to_numpy()
+        vals = vals[np.isfinite(vals)]
+        if vals.size:
+            ax.hist(vals, bins=60, histtype="step", lw=1.5, color=band_colors.get(band, "gray"), label=f"{band} ({vals.size})")
+    ax.set_xlabel(f"{algo} AB magnitude")
+    ax.set_ylabel("Number of objects")
+    ax.set_title(f"{field}: {algo} magnitude distribution")
+    ax.legend()
+    _save(fig, "mag_hist_by_band")
+
+    # 2. magErr vs mag for the reference calculator (r band if present).
+    band = "r" if f"r_{algo}_mag" in df.columns else next((b for b in bands if f"{b}_{algo}_mag" in df.columns), None)
+    if band is not None:
+        m = df[f"{band}_{algo}_mag"].to_numpy()
+        e = df[f"{band}_{algo}_magErr"].to_numpy()
+        ok = np.isfinite(m) & np.isfinite(e)
+        fig, ax = plt.subplots(figsize=(7, 5))
+        ax.scatter(m[ok], e[ok], s=2, alpha=0.3, color=band_colors.get(band, "gray"))
+        ax.set_yscale("log")
+        ax.set_xlabel(f"{band} {algo} AB magnitude")
+        ax.set_ylabel(f"{band} {algo} magnitude error")
+        ax.set_title(f"{field}: photometric error vs magnitude ({band} {algo})")
+        _save(fig, "magerr_vs_mag")
+
+    # 3. Colour-magnitude (g-r vs r) for the reference calculator, if available.
+    if all(f"{b}_{algo}_mag" in df.columns for b in ("g", "r")):
+        g = df[f"g_{algo}_mag"].to_numpy()
+        r = df[f"r_{algo}_mag"].to_numpy()
+        ok = np.isfinite(g) & np.isfinite(r)
+        fig, ax = plt.subplots(figsize=(6, 6))
+        ax.scatter(r[ok], (g - r)[ok], s=2, alpha=0.3, color="k")
+        ax.set_xlabel(f"r ({algo}) AB mag")
+        ax.set_ylabel(f"g - r ({algo})")
+        ax.set_ylim(-1, 3)
+        ax.set_title(f"{field}: colour-magnitude ({algo})")
+        _save(fig, "colour_magnitude_gr")
+
+    # 4. Sky distribution of the objects.
+    if {"coord_ra", "coord_dec"}.issubset(df.columns):
+        fig, ax = plt.subplots(figsize=(6, 6))
+        ax.scatter(df["coord_ra"], df["coord_dec"], s=1, alpha=0.3, color="navy")
+        ax.set_xlabel("RA [deg]")
+        ax.set_ylabel("Dec [deg]")
+        ax.set_aspect("equal", adjustable="datalim")
+        ax.invert_xaxis()
+        ax.set_title(f"{field}: object sky positions ({len(df)} objects)")
+        _save(fig, "sky_positions")
+
+    log.info("Diagnostic figures written to %s/", out_dir)
