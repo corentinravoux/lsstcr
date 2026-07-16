@@ -26,6 +26,7 @@ Created: 2026-07-16
 
 from __future__ import annotations
 
+import gc
 import logging
 import os
 import re
@@ -125,8 +126,30 @@ def discover_calculators(columns: list[str], bands: list[str]) -> list[str]:
     return sorted(algos)
 
 
+def get_object_columns(butler, patch_dataid: dict, skymap: str) -> list[str]:
+    """Return the column names of the ``object`` table *without* reading the rows.
+
+    Tries the schema-only ``object.columns`` derived component first (no row data
+    is materialised); falls back to reading a single patch and taking its columns
+    (immediately released) if that component is unavailable.
+    """
+    dataid = {"skymap": skymap, **patch_dataid}
+    try:
+        cols = butler.get("object.columns", dataId=dataid)
+        return [str(c) for c in list(cols)]
+    except Exception as exc:  # noqa: BLE001 - fall back to a full read of one patch
+        log.info("object.columns component unavailable (%s); reading one patch for schema", exc)
+        df = butler.get("object", dataId=dataid)
+        if not isinstance(df, pd.DataFrame):
+            df = df.to_pandas()
+        cols = list(df.columns)
+        del df
+        gc.collect()
+        return cols
+
+
 def probe_object_schema(butler, patch_dataid: dict, skymap: str, bands: list[str]) -> tuple[list[str], list[str]]:
-    """Load one ``object`` table and inspect its schema.
+    """Inspect the ``object`` schema (columns only, no row data loaded).
 
     Returns
     -------
@@ -145,10 +168,7 @@ def probe_object_schema(butler, patch_dataid: dict, skymap: str, bands: list[str
         case magnitudes cannot be derived from this dataset).
     """
     dataid = {"skymap": skymap, **patch_dataid}
-    df = butler.get("object", dataId=dataid)
-    if not isinstance(df, pd.DataFrame):
-        df = df.to_pandas()
-    all_cols = list(df.columns)
+    all_cols = get_object_columns(butler, patch_dataid, skymap)
 
     calculators = discover_calculators(all_cols, bands)
     if not calculators:
@@ -175,7 +195,6 @@ def probe_object_schema(butler, patch_dataid: dict, skymap: str, bands: list[str
         len(load_columns),
         len(all_cols),
     )
-    del df
     return calculators, load_columns
 
 
@@ -292,7 +311,142 @@ def build_catalog(df: pd.DataFrame, calculators: list[str], bands: list[str]) ->
 
 
 # ---------------------------------------------------------------------------
-# Save
+# Memory helpers
+# ---------------------------------------------------------------------------
+def downcast_floats(df: pd.DataFrame) -> pd.DataFrame:
+    """Downcast float64 columns to float32 in place, except sky coordinates.
+
+    Halves the memory / disk footprint of the flux and magnitude columns. RA/Dec
+    are kept float64 to preserve astrometric precision.
+    """
+    keep64 = {"coord_ra", "coord_dec"}
+    for col in df.columns:
+        if col in keep64:
+            continue
+        if df[col].dtype == np.float64:
+            df[col] = df[col].astype(np.float32)
+    return df
+
+
+# ---------------------------------------------------------------------------
+# Streaming build: one patch at a time, appended to a Parquet file
+# ---------------------------------------------------------------------------
+def stream_field_catalog(
+    butler,
+    patches: list[dict],
+    skymap: str,
+    load_columns: list[str],
+    calculators: list[str],
+    bands: list[str],
+    out_dir: str,
+    field: str,
+    primary_only: bool = True,
+    downcast: bool = True,
+    write_csv: bool = False,
+) -> dict:
+    """Build the field catalogue patch-by-patch, streaming rows straight to disk.
+
+    This is the memory-safe path: at most one patch's ``object`` table is held in
+    RAM at any time. Each patch is loaded (needed columns only), primary-cut,
+    converted to magnitudes, ordered, optionally downcast to float32, and appended
+    as a row group to a single Parquet file via ``pyarrow.parquet.ParquetWriter``.
+    The full catalogue is therefore never materialised in memory.
+
+    Returns
+    -------
+    dict
+        ``{"parquet": path, "csv": path|None, "n_objects": int, "n_seen": int,
+        "n_patches": int}``.
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    os.makedirs(out_dir, exist_ok=True)
+    safe_field = re.sub(r"[^\w\-]", "_", field)
+    base = os.path.join(out_dir, f"objectcat_{safe_field}")
+    parquet_path = base + ".parquet"
+    csv_path = (base + ".csv") if write_csv else None
+
+    writer: "pq.ParquetWriter | None" = None
+    master_cols: list[str] | None = None
+    n_written = 0
+    n_seen = 0
+    n_patches = 0
+
+    try:
+        for i, patch in enumerate(patches):
+            dataid = {"skymap": skymap, **patch}
+            try:
+                df = butler.get("object", dataId=dataid, parameters={"columns": load_columns})
+            except Exception as exc:  # noqa: BLE001 - report and skip unreadable patches
+                log.warning("  patch %s: could not load object table: %s", patch, exc)
+                continue
+            if not isinstance(df, pd.DataFrame):
+                df = df.to_pandas()
+
+            n_seen += len(df)
+            if primary_only and PRIMARY_FLAG in df.columns:
+                df = df[df[PRIMARY_FLAG]].copy()
+
+            fluxes_to_mags(df, calculators, bands)
+            df = build_catalog(df, calculators, bands)
+            if downcast:
+                df = downcast_floats(df)
+
+            # Freeze the column set on the first non-empty patch so every row
+            # group shares one schema; later patches are reindexed to match.
+            if master_cols is None:
+                master_cols = list(df.columns)
+            else:
+                df = df.reindex(columns=master_cols)
+
+            table = pa.Table.from_pandas(df, preserve_index=False)
+            if writer is None:
+                writer = pq.ParquetWriter(parquet_path, table.schema)
+            else:
+                table = table.cast(writer.schema)
+            writer.write_table(table)
+
+            if write_csv:
+                df.to_csv(csv_path, mode="a", header=(n_patches == 0), index=False)
+
+            n_written += len(df)
+            n_patches += 1
+            if i % 5 == 0 or i == len(patches) - 1:
+                log.info(
+                    "  patch %d/%d  tract=%s patch=%s  +%d objects  (total %d)",
+                    i + 1,
+                    len(patches),
+                    patch["tract"],
+                    patch["patch"],
+                    len(df),
+                    n_written,
+                )
+
+            del df, table
+            gc.collect()
+    finally:
+        if writer is not None:
+            writer.close()
+
+    if n_written == 0:
+        raise RuntimeError("No objects were written for any patch of the field.")
+
+    log.info("Streamed catalogue: %d objects (%d before primary cut) across %d patches", n_written, n_seen, n_patches)
+    log.info("  -> parquet %s", parquet_path)
+    if write_csv:
+        log.info("  -> csv     %s", csv_path)
+    return {
+        "parquet": parquet_path,
+        "csv": csv_path,
+        "n_objects": n_written,
+        "n_seen": n_seen,
+        "n_patches": n_patches,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Save (in-memory path; kept for small fields)
 # ---------------------------------------------------------------------------
 def save_catalog(df: pd.DataFrame, out_dir: str, field: str) -> dict[str, str]:
     """Write the catalogue to parquet + csv. Returns the paths written."""
@@ -311,6 +465,112 @@ def save_catalog(df: pd.DataFrame, out_dir: str, field: str) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 # Diagnostics (catalogue-derived only, no images)
 # ---------------------------------------------------------------------------
+def _read_cols(parquet_path: str, columns: list[str]) -> pd.DataFrame:
+    """Read only *columns* that exist in the parquet file (memory-light)."""
+    import pyarrow.parquet as pq
+
+    present = set(pq.ParquetFile(parquet_path).schema.names)
+    want = [c for c in columns if c in present]
+    if not want:
+        return pd.DataFrame()
+    return pd.read_parquet(parquet_path, columns=want)
+
+
+def make_diagnostics_from_parquet(
+    parquet_path: str,
+    calculators: list[str],
+    bands: list[str],
+    out_dir: str,
+    field: str,
+    ref_algo: str = "psf",
+) -> None:
+    """Memory-safe diagnostics: read only the 1-2 columns each figure needs.
+
+    Never loads the full catalogue into memory. Produces the same figures as
+    :func:`make_diagnostics` but each panel reads its columns from disk.
+    """
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    os.makedirs(out_dir, exist_ok=True)
+    safe_field = re.sub(r"[^\w\-]", "_", field)
+    algo = ref_algo if ref_algo in calculators else calculators[0]
+    band_colors = {"u": "purple", "g": "blue", "r": "green", "i": "orange", "z": "red", "y": "brown"}
+
+    def _save(fig, name):
+        for ext in ("pdf", "png"):
+            fig.savefig(os.path.join(out_dir, f"{name}_{safe_field}.{ext}"), bbox_inches="tight")
+        plt.close(fig)
+
+    # 1. Magnitude histograms per band (reads one mag column at a time).
+    fig, ax = plt.subplots(figsize=(7, 5))
+    for band in bands:
+        sub = _read_cols(parquet_path, [f"{band}_{algo}_mag"])
+        if sub.empty:
+            continue
+        vals = sub.iloc[:, 0].to_numpy()
+        vals = vals[np.isfinite(vals)]
+        if vals.size:
+            ax.hist(vals, bins=60, histtype="step", lw=1.5, color=band_colors.get(band, "gray"), label=f"{band} ({vals.size})")
+        del sub
+    ax.set_xlabel(f"{algo} AB magnitude")
+    ax.set_ylabel("Number of objects")
+    ax.set_title(f"{field}: {algo} magnitude distribution")
+    ax.legend()
+    _save(fig, "mag_hist_by_band")
+
+    # 2. magErr vs mag (r band if present).
+    band = "r" if not _read_cols(parquet_path, [f"r_{algo}_mag"]).empty else next(
+        (b for b in bands if not _read_cols(parquet_path, [f"{b}_{algo}_mag"]).empty), None
+    )
+    if band is not None:
+        sub = _read_cols(parquet_path, [f"{band}_{algo}_mag", f"{band}_{algo}_magErr"])
+        if sub.shape[1] == 2:
+            m = sub.iloc[:, 0].to_numpy()
+            e = sub.iloc[:, 1].to_numpy()
+            ok = np.isfinite(m) & np.isfinite(e)
+            fig, ax = plt.subplots(figsize=(7, 5))
+            ax.scatter(m[ok], e[ok], s=2, alpha=0.3, color=band_colors.get(band, "gray"))
+            ax.set_yscale("log")
+            ax.set_xlabel(f"{band} {algo} AB magnitude")
+            ax.set_ylabel(f"{band} {algo} magnitude error")
+            ax.set_title(f"{field}: photometric error vs magnitude ({band} {algo})")
+            _save(fig, "magerr_vs_mag")
+        del sub
+
+    # 3. Colour-magnitude (g-r vs r).
+    sub = _read_cols(parquet_path, [f"g_{algo}_mag", f"r_{algo}_mag"])
+    if sub.shape[1] == 2:
+        g = sub[f"g_{algo}_mag"].to_numpy()
+        r = sub[f"r_{algo}_mag"].to_numpy()
+        ok = np.isfinite(g) & np.isfinite(r)
+        fig, ax = plt.subplots(figsize=(6, 6))
+        ax.scatter(r[ok], (g - r)[ok], s=2, alpha=0.3, color="k")
+        ax.set_xlabel(f"r ({algo}) AB mag")
+        ax.set_ylabel(f"g - r ({algo})")
+        ax.set_ylim(-1, 3)
+        ax.set_title(f"{field}: colour-magnitude ({algo})")
+        _save(fig, "colour_magnitude_gr")
+    del sub
+
+    # 4. Sky distribution.
+    sub = _read_cols(parquet_path, ["coord_ra", "coord_dec"])
+    if sub.shape[1] == 2:
+        fig, ax = plt.subplots(figsize=(6, 6))
+        ax.scatter(sub["coord_ra"], sub["coord_dec"], s=1, alpha=0.3, color="navy")
+        ax.set_xlabel("RA [deg]")
+        ax.set_ylabel("Dec [deg]")
+        ax.set_aspect("equal", adjustable="datalim")
+        ax.invert_xaxis()
+        ax.set_title(f"{field}: object sky positions ({len(sub)} objects)")
+        _save(fig, "sky_positions")
+    del sub
+
+    log.info("Diagnostic figures written to %s/", out_dir)
+
+
 def make_diagnostics(
     df: pd.DataFrame,
     calculators: list[str],

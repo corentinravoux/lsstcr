@@ -10,7 +10,14 @@ GaaP, Sérsic, aperture, calib, …).
 | File | Role |
 |---|---|
 | `01_ExtractObjectMagnitudes.ipynb` | Thin driver. Edit only the USER CONFIGURATION cell. |
-| `libObjectCatalog.py` | Reusable engine: patch selection, schema probe, load, flux→mag, save, diagnostics. |
+| `libObjectCatalog.py` | Reusable engine: patch selection, schema-only probe, **streaming** flux→mag build, disk-based diagnostics. |
+
+## Memory
+
+Built to stay under the 16 GB RSP limit: the catalogue is streamed **one patch at
+a time** to a Parquet file (`stream_field_catalog`), so the full field is never in
+RAM; the schema probe reads columns only (no rows); diagnostics read back just the
+columns each figure needs. Fluxes/magnitudes are stored as float32 (`DOWNCAST`).
 
 ## Where to run
 
