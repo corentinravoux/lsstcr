@@ -14,10 +14,17 @@ GaaP, Sérsic, aperture, calib, …).
 
 ## Memory
 
-Built to stay under the 16 GB RSP limit: the catalogue is streamed **one patch at
-a time** to a Parquet file (`stream_field_catalog`), so the full field is never in
-RAM; the schema probe reads columns only (no rows); diagnostics read back just the
-columns each figure needs. Fluxes/magnitudes are stored as float32 (`DOWNCAST`).
+Built to stay under the 16 GB RSP limit — nothing large is ever fully in RAM:
+
+- **Build**: the catalogue is streamed **one patch at a time** to a Parquet file
+  (`stream_field_catalog`); peak memory is a single patch. With `STAGE_IN_TMP`
+  (default on) the file is written to a scratch tmp dir and moved to the output at
+  the end.
+- **Probe**: schema only (the `object.columns` component), no rows loaded.
+- **Diagnostics**: histograms are accumulated **batch by batch** from the Parquet
+  file; scatter panels are drawn from a bounded random subsample (`MAX_SCATTER`,
+  default 200k points). The peek reads only the first row group.
+- Fluxes/magnitudes stored as float32 (`DOWNCAST`); RA/Dec kept float64.
 
 ## Where to run
 

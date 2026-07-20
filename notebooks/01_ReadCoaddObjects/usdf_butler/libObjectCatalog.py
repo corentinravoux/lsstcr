@@ -343,6 +343,7 @@ def stream_field_catalog(
     primary_only: bool = True,
     downcast: bool = True,
     write_csv: bool = False,
+    tmp_stage: bool = True,
 ) -> dict:
     """Build the field catalogue patch-by-patch, streaming rows straight to disk.
 
@@ -358,6 +359,9 @@ def stream_field_catalog(
         ``{"parquet": path, "csv": path|None, "n_objects": int, "n_seen": int,
         "n_patches": int}``.
     """
+    import shutil
+    import tempfile
+
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -366,6 +370,19 @@ def stream_field_catalog(
     base = os.path.join(out_dir, f"objectcat_{safe_field}")
     parquet_path = base + ".parquet"
     csv_path = (base + ".csv") if write_csv else None
+
+    # Build into a scratch file first, then move to the final location. Keeps the
+    # working file off the (possibly small / networked) output filesystem and
+    # leaves no half-written catalogue behind if the run is interrupted.
+    if tmp_stage:
+        tmp_dir = tempfile.mkdtemp(prefix="objectcat_")
+        write_parquet_path = os.path.join(tmp_dir, os.path.basename(parquet_path))
+        write_csv_path = os.path.join(tmp_dir, os.path.basename(csv_path)) if write_csv else None
+        log.info("Staging catalogue in scratch dir: %s", tmp_dir)
+    else:
+        tmp_dir = None
+        write_parquet_path = parquet_path
+        write_csv_path = csv_path
 
     writer: "pq.ParquetWriter | None" = None
     master_cols: list[str] | None = None
@@ -402,13 +419,13 @@ def stream_field_catalog(
 
             table = pa.Table.from_pandas(df, preserve_index=False)
             if writer is None:
-                writer = pq.ParquetWriter(parquet_path, table.schema)
+                writer = pq.ParquetWriter(write_parquet_path, table.schema)
             else:
                 table = table.cast(writer.schema)
             writer.write_table(table)
 
             if write_csv:
-                df.to_csv(csv_path, mode="a", header=(n_patches == 0), index=False)
+                df.to_csv(write_csv_path, mode="a", header=(n_patches == 0), index=False)
 
             n_written += len(df)
             n_patches += 1
@@ -430,7 +447,16 @@ def stream_field_catalog(
             writer.close()
 
     if n_written == 0:
+        if tmp_dir is not None:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
         raise RuntimeError("No objects were written for any patch of the field.")
+
+    # Move the finished catalogue from scratch to its final location.
+    if tmp_dir is not None:
+        shutil.move(write_parquet_path, parquet_path)
+        if write_csv:
+            shutil.move(write_csv_path, csv_path)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
     log.info("Streamed catalogue: %d objects (%d before primary cut) across %d patches", n_written, n_seen, n_patches)
     log.info("  -> parquet %s", parquet_path)
@@ -465,15 +491,74 @@ def save_catalog(df: pd.DataFrame, out_dir: str, field: str) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 # Diagnostics (catalogue-derived only, no images)
 # ---------------------------------------------------------------------------
-def _read_cols(parquet_path: str, columns: list[str]) -> pd.DataFrame:
-    """Read only *columns* that exist in the parquet file (memory-light)."""
+def _present(parquet_path: str, columns: list[str]) -> list[str]:
+    """Return the subset of *columns* that exist in the parquet schema."""
     import pyarrow.parquet as pq
 
-    present = set(pq.ParquetFile(parquet_path).schema.names)
-    want = [c for c in columns if c in present]
-    if not want:
-        return pd.DataFrame()
-    return pd.read_parquet(parquet_path, columns=want)
+    names = set(pq.ParquetFile(parquet_path).schema.names)
+    return [c for c in columns if c in names]
+
+
+def mag_histogram_counts(
+    parquet_path: str,
+    bands: list[str],
+    algo: str,
+    edges: np.ndarray,
+    batch_size: int = 500_000,
+) -> dict[str, np.ndarray]:
+    """Accumulate per-band magnitude histogram counts by streaming the parquet.
+
+    Reads the file in row batches (never a whole column at once) and adds each
+    batch's counts into fixed *edges*. Returns ``{band: counts}`` for the bands
+    whose ``{band}_{algo}_mag`` column exists.
+    """
+    import pyarrow.parquet as pq
+
+    cols = _present(parquet_path, [f"{b}_{algo}_mag" for b in bands])
+    if not cols:
+        return {}
+    counts = {c: np.zeros(len(edges) - 1, dtype=np.int64) for c in cols}
+    pf = pq.ParquetFile(parquet_path)
+    for batch in pf.iter_batches(columns=cols, batch_size=batch_size):
+        d = batch.to_pandas()
+        for c in cols:
+            v = d[c].to_numpy()
+            v = v[np.isfinite(v)]
+            if v.size:
+                counts[c] += np.histogram(v, bins=edges)[0]
+        del d
+    return {c.rsplit(f"_{algo}_mag", 1)[0]: counts[c] for c in cols}
+
+
+def _sample_columns(
+    parquet_path: str,
+    columns: list[str],
+    max_points: int,
+    batch_size: int = 500_000,
+    seed: int = 0,
+) -> "pd.DataFrame | None":
+    """Return a bounded random subsample (<= ~max_points rows) of *columns*.
+
+    Streams the parquet in batches and keeps a fixed fraction of each, so peak
+    memory is one batch plus the (capped) accumulated sample -- never the whole
+    column. Returns ``None`` if any requested column is missing.
+    """
+    import pyarrow.parquet as pq
+
+    if _present(parquet_path, columns) != columns:
+        return None
+    pf = pq.ParquetFile(parquet_path)
+    total = pf.metadata.num_rows
+    frac = 1.0 if total <= max_points else max_points / total
+    parts: list[pd.DataFrame] = []
+    for batch in pf.iter_batches(columns=columns, batch_size=batch_size):
+        d = batch.to_pandas()
+        if frac < 1.0:
+            d = d.sample(frac=frac, random_state=seed)
+        parts.append(d)
+    if not parts:
+        return None
+    return pd.concat(parts, ignore_index=True)
 
 
 def make_diagnostics_from_parquet(
@@ -483,11 +568,13 @@ def make_diagnostics_from_parquet(
     out_dir: str,
     field: str,
     ref_algo: str = "psf",
+    max_scatter: int = 200_000,
 ) -> None:
-    """Memory-safe diagnostics: read only the 1-2 columns each figure needs.
+    """Memory-safe diagnostics streamed from the parquet file.
 
-    Never loads the full catalogue into memory. Produces the same figures as
-    :func:`make_diagnostics` but each panel reads its columns from disk.
+    Histograms are accumulated batch-by-batch; scatter panels are drawn from a
+    bounded random subsample (``max_scatter`` points). The full catalogue is
+    never held in memory -- the on-disk parquet is the backing store.
     """
     import matplotlib
 
@@ -504,30 +591,25 @@ def make_diagnostics_from_parquet(
             fig.savefig(os.path.join(out_dir, f"{name}_{safe_field}.{ext}"), bbox_inches="tight")
         plt.close(fig)
 
-    # 1. Magnitude histograms per band (reads one mag column at a time).
-    fig, ax = plt.subplots(figsize=(7, 5))
-    for band in bands:
-        sub = _read_cols(parquet_path, [f"{band}_{algo}_mag"])
-        if sub.empty:
-            continue
-        vals = sub.iloc[:, 0].to_numpy()
-        vals = vals[np.isfinite(vals)]
-        if vals.size:
-            ax.hist(vals, bins=60, histtype="step", lw=1.5, color=band_colors.get(band, "gray"), label=f"{band} ({vals.size})")
-        del sub
-    ax.set_xlabel(f"{algo} AB magnitude")
-    ax.set_ylabel("Number of objects")
-    ax.set_title(f"{field}: {algo} magnitude distribution")
-    ax.legend()
-    _save(fig, "mag_hist_by_band")
+    # 1. Magnitude histograms per band (accumulated over batches).
+    edges = np.linspace(14.0, 32.0, 181)
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    counts = mag_histogram_counts(parquet_path, bands, algo, edges)
+    if counts:
+        fig, ax = plt.subplots(figsize=(7, 5))
+        for band, cnt in counts.items():
+            ax.step(centers, cnt, where="mid", lw=1.5, color=band_colors.get(band, "gray"), label=f"{band} ({int(cnt.sum())})")
+        ax.set_xlabel(f"{algo} AB magnitude")
+        ax.set_ylabel("Number of objects")
+        ax.set_title(f"{field}: {algo} magnitude distribution")
+        ax.legend()
+        _save(fig, "mag_hist_by_band")
 
-    # 2. magErr vs mag (r band if present).
-    band = "r" if not _read_cols(parquet_path, [f"r_{algo}_mag"]).empty else next(
-        (b for b in bands if not _read_cols(parquet_path, [f"{b}_{algo}_mag"]).empty), None
-    )
+    # 2. magErr vs mag (r band if present, else first available), subsampled.
+    band = next((b for b in (["r"] + bands) if _present(parquet_path, [f"{b}_{algo}_mag"])), None)
     if band is not None:
-        sub = _read_cols(parquet_path, [f"{band}_{algo}_mag", f"{band}_{algo}_magErr"])
-        if sub.shape[1] == 2:
+        sub = _sample_columns(parquet_path, [f"{band}_{algo}_mag", f"{band}_{algo}_magErr"], max_scatter)
+        if sub is not None:
             m = sub.iloc[:, 0].to_numpy()
             e = sub.iloc[:, 1].to_numpy()
             ok = np.isfinite(m) & np.isfinite(e)
@@ -536,13 +618,13 @@ def make_diagnostics_from_parquet(
             ax.set_yscale("log")
             ax.set_xlabel(f"{band} {algo} AB magnitude")
             ax.set_ylabel(f"{band} {algo} magnitude error")
-            ax.set_title(f"{field}: photometric error vs magnitude ({band} {algo})")
+            ax.set_title(f"{field}: photometric error vs magnitude ({band} {algo}, <= {max_scatter} pts)")
             _save(fig, "magerr_vs_mag")
-        del sub
+            del sub
 
-    # 3. Colour-magnitude (g-r vs r).
-    sub = _read_cols(parquet_path, [f"g_{algo}_mag", f"r_{algo}_mag"])
-    if sub.shape[1] == 2:
+    # 3. Colour-magnitude (g-r vs r), subsampled.
+    sub = _sample_columns(parquet_path, [f"g_{algo}_mag", f"r_{algo}_mag"], max_scatter)
+    if sub is not None:
         g = sub[f"g_{algo}_mag"].to_numpy()
         r = sub[f"r_{algo}_mag"].to_numpy()
         ok = np.isfinite(g) & np.isfinite(r)
@@ -551,22 +633,22 @@ def make_diagnostics_from_parquet(
         ax.set_xlabel(f"r ({algo}) AB mag")
         ax.set_ylabel(f"g - r ({algo})")
         ax.set_ylim(-1, 3)
-        ax.set_title(f"{field}: colour-magnitude ({algo})")
+        ax.set_title(f"{field}: colour-magnitude ({algo}, <= {max_scatter} pts)")
         _save(fig, "colour_magnitude_gr")
-    del sub
+        del sub
 
-    # 4. Sky distribution.
-    sub = _read_cols(parquet_path, ["coord_ra", "coord_dec"])
-    if sub.shape[1] == 2:
+    # 4. Sky distribution, subsampled.
+    sub = _sample_columns(parquet_path, ["coord_ra", "coord_dec"], max_scatter)
+    if sub is not None:
         fig, ax = plt.subplots(figsize=(6, 6))
         ax.scatter(sub["coord_ra"], sub["coord_dec"], s=1, alpha=0.3, color="navy")
         ax.set_xlabel("RA [deg]")
         ax.set_ylabel("Dec [deg]")
         ax.set_aspect("equal", adjustable="datalim")
         ax.invert_xaxis()
-        ax.set_title(f"{field}: object sky positions ({len(sub)} objects)")
+        ax.set_title(f"{field}: object sky positions (<= {max_scatter} pts)")
         _save(fig, "sky_positions")
-    del sub
+        del sub
 
     log.info("Diagnostic figures written to %s/", out_dir)
 
