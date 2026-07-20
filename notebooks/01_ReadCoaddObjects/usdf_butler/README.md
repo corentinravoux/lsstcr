@@ -47,15 +47,23 @@ hundreds of flux columns and a long tail of faint noise detections):
 - **`CALCULATORS`** — curated list of major estimators (`psf, cModel, kron,
   gaap1p0, sersic`). This excludes the ~30 other `*Flux` columns (all aperture
   radii, all GaaP variants). Set to `None` to keep everything (huge).
+- **`PRIMARY_ONLY=True`** — keep only `detect_isPrimary`: drops deblend
+  parents+children and patch/tract-overlap duplicates. This is usually the biggest
+  reducer; if the column is absent the run warns loudly (counts will be inflated).
+- **`EXCLUDE_SKY=True`** — drop `sky_object` empty-sky measurement rows.
 - **`MAG_MIN` / `MAG_MAX`** on `SELECT_BAND`/`SELECT_ALGO` — drops objects outside
   the magnitude range (removes the faint noise tail). Either bound can be `None`.
+- **`MAX_MAGERR`** (default 0.2 ≈ S/N 5) on the reference band — removes the huge
+  tail of low-S/N / spurious faint detections that dominate deep coadds. This is
+  the key cut for realistic counts. `None` to disable.
 - **`RADIUS_DEG`** — applied per object: only objects within this radius of the
   field centre are kept, not the full area of every overlapping patch.
-- **`KEEP_FLUXES=False`** (default) writes only `_mag` / `_magErr`, dropping the
-  raw flux/err/flag columns.
+- **`KEEP_FLUXES=False`** (default) writes only `_mag` / `_magErr`.
 
-If the file is still too big, tighten `MAG_MAX`, shrink `RADIUS_DEG`, or drop
-bands/estimators.
+The build logs **attrition** at each stage (loaded → primary → non-sky →
+in-radius → mag → S/N) and cell 4b inspects one patch, so you can see exactly
+where the count comes from. If the file is still too big, tighten `MAX_MAGERR` or
+`MAG_MAX`, shrink `RADIUS_DEG`, or drop bands/estimators.
 
 ## Output
 

@@ -209,6 +209,18 @@ def probe_object_schema(
     load_columns: list[str] = [c for c in ID_COLUMNS if c in colset]
     if PRIMARY_FLAG in colset:
         load_columns.append(PRIMARY_FLAG)
+    else:
+        log.warning(
+            "'%s' is NOT in the object schema — the primary/dedup cut cannot be "
+            "applied and the catalogue will contain deblend parents+children and "
+            "patch-overlap duplicates. Columns like it: %s",
+            PRIMARY_FLAG,
+            [c for c in all_cols if "primary" in c.lower() or "isDeblended" in c or "Inner" in c][:8],
+        )
+    # Carry quality columns used to clean the sample, when present.
+    for extra in ("sky_object",):
+        if extra in colset:
+            load_columns.append(extra)
     for band in bands:
         for algo in calculators:
             for suffix in ("Flux", "FluxErr", "Flux_flag"):
@@ -399,7 +411,9 @@ def stream_field_catalog(
     select_algo: str = "cModel",
     mag_min: "float | None" = None,
     mag_max: "float | None" = None,
+    max_magerr: "float | None" = None,
     primary_only: bool = True,
+    exclude_sky: bool = True,
     keep_fluxes: bool = False,
     downcast: bool = True,
     write_csv: bool = False,
@@ -455,18 +469,23 @@ def stream_field_catalog(
         write_parquet_path = parquet_path
         write_csv_path = csv_path
 
-    # Column used for the magnitude cut, if requested.
+    # Reference band/estimator for the magnitude and S/N cuts.
     do_mag_cut = (mag_min is not None) or (mag_max is not None)
-    sel_col = None
-    if do_mag_cut:
+    do_snr_cut = max_magerr is not None
+    sel_col = sel_err_col = None
+    if do_mag_cut or do_snr_cut:
         sband = select_band if select_band is not None else ("i" if "i" in bands else bands[0])
         if select_algo in calculators and sband in bands:
             sel_col = f"{sband}_{select_algo}_mag"
-            log.info("Magnitude cut on %s: [%s, %s]", sel_col, mag_min, mag_max)
+            sel_err_col = f"{sband}_{select_algo}_magErr"
+            if do_mag_cut:
+                log.info("Magnitude cut on %s: [%s, %s]", sel_col, mag_min, mag_max)
+            if do_snr_cut:
+                log.info("S/N cut: %s <= %.3f mag (S/N >~ %.1f)", sel_err_col, max_magerr, 1.0857 / max_magerr)
         else:
             log.warning(
-                "Magnitude cut requested but selection estimator '%s'/band '%s' "
-                "is not available; skipping the magnitude cut.",
+                "Magnitude/SN cut requested but selection estimator '%s'/band '%s' "
+                "is not available; skipping those cuts.",
                 select_algo,
                 sband,
             )
@@ -479,6 +498,9 @@ def stream_field_catalog(
     n_written = 0
     n_seen = 0
     n_patches = 0
+    # attrition counters (aggregated across patches)
+    att = {"primary": 0, "sky": 0, "radius": 0, "mag": 0, "snr": 0}
+    primary_warned = False
 
     try:
         for i, patch in enumerate(patches):
@@ -492,8 +514,25 @@ def stream_field_catalog(
                 df = df.to_pandas()
 
             n_seen += len(df)
-            if primary_only and PRIMARY_FLAG in df.columns:
-                df = df[df[PRIMARY_FLAG]].copy()
+
+            # Primary/dedup cut: drops deblend parents+children duplicates and
+            # patch/tract-overlap duplicates. This is usually the biggest reducer.
+            if primary_only:
+                if PRIMARY_FLAG in df.columns:
+                    df = df[df[PRIMARY_FLAG]].copy()
+                elif not primary_warned:
+                    log.warning(
+                        "primary_only=True but '%s' is absent — NOT de-duplicating; "
+                        "expect inflated, duplicated counts.",
+                        PRIMARY_FLAG,
+                    )
+                    primary_warned = True
+            att["primary"] += len(df)
+
+            # Drop empty-sky measurement objects.
+            if exclude_sky and "sky_object" in df.columns:
+                df = df[~df["sky_object"].astype(bool)]
+            att["sky"] += len(df)
 
             fluxes_to_mags(df, calculators, bands)
 
@@ -501,9 +540,10 @@ def stream_field_catalog(
             if do_radius_cut and {"coord_ra", "coord_dec"}.issubset(df.columns):
                 sep = angular_sep_deg(df["coord_ra"].to_numpy(), df["coord_dec"].to_numpy(), center[0], center[1])
                 df = df[sep <= radius_deg]
+            att["radius"] += len(df)
 
             # Magnitude cut: drop the faint noise tail (and any saturated bright).
-            if sel_col is not None and sel_col in df.columns:
+            if do_mag_cut and sel_col is not None and sel_col in df.columns:
                 m = df[sel_col].to_numpy()
                 keep = np.isfinite(m)
                 if mag_min is not None:
@@ -511,6 +551,13 @@ def stream_field_catalog(
                 if mag_max is not None:
                     keep &= m <= mag_max
                 df = df[keep]
+            att["mag"] += len(df)
+
+            # S/N cut: keep only well-measured objects (small magnitude error).
+            if do_snr_cut and sel_err_col is not None and sel_err_col in df.columns:
+                e = df[sel_err_col].to_numpy()
+                df = df[np.isfinite(e) & (e <= max_magerr)]
+            att["snr"] += len(df)
 
             if len(df) == 0:
                 continue
@@ -567,7 +614,16 @@ def stream_field_catalog(
             shutil.move(write_csv_path, csv_path)
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    log.info("Streamed catalogue: %d objects (%d before primary cut) across %d patches", n_written, n_seen, n_patches)
+    log.info("Streamed catalogue: %d objects across %d patches", n_written, n_patches)
+    log.info(
+        "Attrition:  loaded %d  -> primary %d  -> non-sky %d  -> in-radius %d  -> mag-cut %d  -> SN-cut %d",
+        n_seen,
+        att["primary"],
+        att["sky"],
+        att["radius"],
+        att["mag"],
+        att["snr"],
+    )
     log.info("  -> parquet %s", parquet_path)
     if write_csv:
         log.info("  -> csv     %s", csv_path)
@@ -577,6 +633,7 @@ def stream_field_catalog(
         "n_objects": n_written,
         "n_seen": n_seen,
         "n_patches": n_patches,
+        "attrition": att,
     }
 
 
