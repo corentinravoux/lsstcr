@@ -51,6 +51,16 @@ hundreds of flux columns and a long tail of faint noise detections):
   parents+children and patch/tract-overlap duplicates. This is usually the biggest
   reducer; if the column is absent the run warns loudly (counts will be inflated).
 - **`EXCLUDE_SKY=True`** — drop `sky_object` empty-sky measurement rows.
+- **`APPLY_QUALITY_FLAGS=True`** — reject objects flagged bad on the selection
+  band, using the Rubin DP1-recommended base set (`psfFlux_flag`,
+  `pixelFlags_saturatedCenter`, `pixelFlags_crCenter`,
+  `pixelFlags_interpolatedCenter`, `pixelFlags_bad`, `pixelFlags_sensor_edgeCenter`,
+  `invalidPsfFlag`) plus the selection estimator's own failure flag (e.g.
+  `i_cModel_flag`). Each is applied only if present in the schema. Source:
+  [flag recommendations](https://dp1.lsst.io/products/flags/flag_recommendations.html).
+  Override the set with `QUALITY_FLAGS` (list of bare suffixes).
+- **`EXTENDEDNESS`** — `"star"` (extendedness 0) or `"galaxy"` (extendedness 1) on
+  the selection band; `None` keeps both.
 - **`MAG_MIN` / `MAG_MAX`** on `SELECT_BAND`/`SELECT_ALGO` — drops objects outside
   the magnitude range (removes the faint noise tail). Either bound can be `None`.
 - **`MAX_MAGERR`** (default 0.2 ≈ S/N 5) on the reference band — removes the huge

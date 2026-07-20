@@ -58,6 +58,65 @@ PRIMARY_FLAG = "detect_isPrimary"
 # the column count without adding much for a general-purpose catalogue.
 DEFAULT_CALCULATORS = ["psf", "cModel", "kron", "gaap1p0", "sersic"]
 
+# DP1-recommended base quality flags for a clean object sample (from
+# https://dp1.lsst.io/products/flags/flag_recommendations.html). Each is True when
+# the object is bad, so the cut *rejects* rows where any is True. These are bare
+# suffixes; at runtime they are prefixed with the selection band (e.g. "i_").
+DEFAULT_QUALITY_FLAGS = [
+    "psfFlux_flag",                     # PSF flux measurement failed
+    "pixelFlags_saturatedCenter",       # saturated pixel in the 3x3 centre
+    "pixelFlags_crCenter",              # cosmic ray at the centre
+    "pixelFlags_interpolatedCenter",    # interpolated pixel at the centre
+    "pixelFlags_bad",                   # known bad detector pixels in footprint
+    "pixelFlags_sensor_edgeCenter",     # object centre on a detector edge
+    "invalidPsfFlag",                   # PSF model invalid at the object
+]
+
+
+def algo_flag_name(algo: str) -> str:
+    """Return the measurement-failure flag column suffix for an estimator.
+
+    e.g. ``psf`` -> ``psfFlux_flag``, ``cModel`` -> ``cModel_flag``,
+    ``kron`` -> ``kronFlux_flag``, any ``gaap*`` -> ``gaapFlux_flag``,
+    ``sersic`` -> ``sersic_flag``.
+    """
+    if algo == "psf":
+        return "psfFlux_flag"
+    if algo == "cModel":
+        return "cModel_flag"
+    if algo == "kron":
+        return "kronFlux_flag"
+    if algo.startswith("gaap"):
+        return "gaapFlux_flag"
+    if algo == "sersic":
+        return "sersic_flag"
+    return f"{algo}Flux_flag"
+
+
+def resolve_quality_columns(
+    select_band: str,
+    select_algo: "str | None" = None,
+    quality_flags: "list[str] | None" = None,
+    reject_select_algo_flag: bool = True,
+) -> list[str]:
+    """Build the list of band-prefixed quality-flag columns to reject on.
+
+    Uses :data:`DEFAULT_QUALITY_FLAGS` unless *quality_flags* is given, and adds
+    the selection estimator's own failure flag when *reject_select_algo_flag*.
+    Only names are produced here; missing columns are ignored downstream.
+    """
+    flags = DEFAULT_QUALITY_FLAGS if quality_flags is None else quality_flags
+    cols = [f"{select_band}_{f}" for f in flags]
+    if reject_select_algo_flag and select_algo:
+        cols.append(f"{select_band}_{algo_flag_name(select_algo)}")
+    seen: set[str] = set()
+    out: list[str] = []
+    for c in cols:
+        if c not in seen:
+            seen.add(c)
+            out.append(c)
+    return out
+
 
 # ---------------------------------------------------------------------------
 # Geometry: which tracts / patches cover the requested field
@@ -168,6 +227,7 @@ def probe_object_schema(
     skymap: str,
     bands: list[str],
     wanted: list[str] | None = None,
+    extra_columns: "list[str] | None" = None,
 ) -> tuple[list[str], list[str]]:
     """Inspect the ``object`` schema (columns only, no row data loaded).
 
@@ -218,8 +278,8 @@ def probe_object_schema(
             [c for c in all_cols if "primary" in c.lower() or "isDeblended" in c or "Inner" in c][:8],
         )
     # Carry quality columns used to clean the sample, when present.
-    for extra in ("sky_object",):
-        if extra in colset:
+    for extra in ["sky_object", *(extra_columns or [])]:
+        if extra in colset and extra not in load_columns:
             load_columns.append(extra)
     for band in bands:
         for algo in calculators:
@@ -227,6 +287,10 @@ def probe_object_schema(
                 col = f"{band}_{algo}{suffix}"
                 if col in colset:
                     load_columns.append(col)
+
+    # De-duplicate (a quality flag such as "<band>_psfFlux_flag" can also be an
+    # estimator's Flux_flag); duplicate names would produce a 2-D column on read.
+    load_columns = list(dict.fromkeys(load_columns))
 
     log.info("Schema probe: %d calculators found: %s", len(calculators), calculators)
     log.info(
@@ -412,6 +476,9 @@ def stream_field_catalog(
     mag_min: "float | None" = None,
     mag_max: "float | None" = None,
     max_magerr: "float | None" = None,
+    reject_flags: "list[str] | None" = None,
+    extendedness_col: "str | None" = None,
+    extendedness_value: "float | None" = None,
     primary_only: bool = True,
     exclude_sky: bool = True,
     keep_fluxes: bool = False,
@@ -492,6 +559,13 @@ def stream_field_catalog(
     do_radius_cut = (center is not None) and (radius_deg is not None)
     if do_radius_cut:
         log.info("Radius cut: objects within %.3f deg of (%.4f, %+.4f)", radius_deg, center[0], center[1])
+    reject_flags = list(reject_flags or [])
+    if reject_flags:
+        log.info("Quality-flag cut (reject if True): %s", reject_flags)
+    do_ext_cut = (extendedness_col is not None) and (extendedness_value is not None)
+    if do_ext_cut:
+        kind = "point sources" if extendedness_value == 0 else "extended sources"
+        log.info("Extendedness cut: %s == %s (%s)", extendedness_col, extendedness_value, kind)
 
     writer: "pq.ParquetWriter | None" = None
     master_cols: list[str] | None = None
@@ -499,8 +573,9 @@ def stream_field_catalog(
     n_seen = 0
     n_patches = 0
     # attrition counters (aggregated across patches)
-    att = {"primary": 0, "sky": 0, "radius": 0, "mag": 0, "snr": 0}
+    att = {"primary": 0, "sky": 0, "flags": 0, "ext": 0, "radius": 0, "mag": 0, "snr": 0}
     primary_warned = False
+    flags_missing_warned = False
 
     try:
         for i, patch in enumerate(patches):
@@ -533,6 +608,24 @@ def stream_field_catalog(
             if exclude_sky and "sky_object" in df.columns:
                 df = df[~df["sky_object"].astype(bool)]
             att["sky"] += len(df)
+
+            # Quality-flag cut: reject rows where any recommended flag is True.
+            present_flags = [c for c in reject_flags if c in df.columns]
+            if reject_flags and not present_flags and not flags_missing_warned:
+                log.warning("None of the requested quality flags %s are in the schema; flag cut skipped.", reject_flags)
+                flags_missing_warned = True
+            if present_flags:
+                bad = np.zeros(len(df), dtype=bool)
+                for c in present_flags:
+                    bad |= df[c].fillna(True).to_numpy(dtype=bool)
+                df = df[~bad]
+            att["flags"] += len(df)
+
+            # Extendedness (star/galaxy) selection.
+            if do_ext_cut and extendedness_col in df.columns:
+                ev = df[extendedness_col].to_numpy()
+                df = df[np.isfinite(ev) & (ev == extendedness_value)]
+            att["ext"] += len(df)
 
             fluxes_to_mags(df, calculators, bands)
 
@@ -616,10 +709,13 @@ def stream_field_catalog(
 
     log.info("Streamed catalogue: %d objects across %d patches", n_written, n_patches)
     log.info(
-        "Attrition:  loaded %d  -> primary %d  -> non-sky %d  -> in-radius %d  -> mag-cut %d  -> SN-cut %d",
+        "Attrition:  loaded %d -> primary %d -> non-sky %d -> flags %d -> ext %d "
+        "-> in-radius %d -> mag %d -> SN %d",
         n_seen,
         att["primary"],
         att["sky"],
+        att["flags"],
+        att["ext"],
         att["radius"],
         att["mag"],
         att["snr"],
