@@ -39,13 +39,31 @@ Pipelines; it does **not** run on a machine without the stack.
    `FIELD_RADEC` directly) and, if needed, `RADIUS_DEG`, `BANDS`, `PRIMARY_ONLY`.
 3. Run all cells.
 
+## Keeping the catalogue small
+
+Three selections in the config cell control the size (the `object` table has
+hundreds of flux columns and a long tail of faint noise detections):
+
+- **`CALCULATORS`** — curated list of major estimators (`psf, cModel, kron,
+  gaap1p0, sersic`). This excludes the ~30 other `*Flux` columns (all aperture
+  radii, all GaaP variants). Set to `None` to keep everything (huge).
+- **`MAG_MIN` / `MAG_MAX`** on `SELECT_BAND`/`SELECT_ALGO` — drops objects outside
+  the magnitude range (removes the faint noise tail). Either bound can be `None`.
+- **`RADIUS_DEG`** — applied per object: only objects within this radius of the
+  field centre are kept, not the full area of every overlapping patch.
+- **`KEEP_FLUXES=False`** (default) writes only `_mag` / `_magErr`, dropping the
+  raw flux/err/flag columns.
+
+If the file is still too big, tighten `MAG_MAX`, shrink `RADIUS_DEG`, or drop
+bands/estimators.
+
 ## Output
 
-`data_objectcat_<FIELD>/objectcat_<FIELD>.parquet` (+ `.csv`): one row per object,
-columns `{band}_{calculator}_mag` and `{band}_{calculator}_magErr` for every band
-and available calculator, plus `objectId`, `coord_ra`, `coord_dec`, `tract`,
-`patch`, and the underlying fluxes/flags. Diagnostic figures in
-`figs_objectcat_<FIELD>/`.
+`data_objectcat_<FIELD>/objectcat_<FIELD>.parquet`: one row per selected object,
+columns `{band}_{estimator}_mag` and `{band}_{estimator}_magErr` for every band
+and kept estimator, plus `objectId`, `coord_ra`, `coord_dec`, `tract`, `patch`
+(raw fluxes too if `KEEP_FLUXES=True`; `.csv` too if `WRITE_CSV=True`).
+Diagnostic figures in `figs_objectcat_<FIELD>/`.
 
 Magnitudes are AB, converted from the calibrated nanojansky fluxes via
 `m = -2.5*log10(f_nJy) + 31.4`.

@@ -51,6 +51,13 @@ ID_COLUMNS = ["objectId", "coord_ra", "coord_dec", "tract", "patch"]
 # Column used to select deblended, non-duplicated primary detections.
 PRIMARY_FLAG = "detect_isPrimary"
 
+# The major coadd magnitude estimators, in priority order. This is the default
+# curated set: PSF (point sources), cModel (standard galaxy total flux), Kron,
+# GaaP 1.0" (the recommended flux for colours), and Sersic. It deliberately
+# excludes the many aperture radii (ap03..ap70) and GaaP variants, which multiply
+# the column count without adding much for a general-purpose catalogue.
+DEFAULT_CALCULATORS = ["psf", "cModel", "kron", "gaap1p0", "sersic"]
+
 
 # ---------------------------------------------------------------------------
 # Geometry: which tracts / patches cover the requested field
@@ -108,22 +115,29 @@ def find_field_patches(butler, ra_deg: float, dec_deg: float, radius_deg: float)
 _FLUX_RE = re.compile(r"^(?P<band>[a-zA-Z]+)_(?P<algo>.+)Flux$")
 
 
-def discover_calculators(columns: list[str], bands: list[str]) -> list[str]:
-    """Return the sorted list of flux algorithms present for the requested bands.
+def discover_calculators(columns: list[str], bands: list[str], wanted: list[str] | None = None) -> list[str]:
+    """Return the list of flux algorithms present for the requested bands.
 
     An algorithm is kept only if, for at least one requested band, both the flux
     and its error column exist.
+
+    If *wanted* is given, the result is restricted to that curated set and
+    returned in *wanted* order (missing ones are silently dropped). Otherwise
+    every algorithm found in the schema is returned, sorted — note this can be
+    dozens of columns (all aperture radii, all GaaP variants, ...).
     """
     colset = set(columns)
-    algos: set[str] = set()
+    present: set[str] = set()
     for col in columns:
         m = _FLUX_RE.match(col)
         if not m or m.group("band") not in bands:
             continue
         algo = m.group("algo")
         if f"{m.group('band')}_{algo}FluxErr" in colset:
-            algos.add(algo)
-    return sorted(algos)
+            present.add(algo)
+    if wanted is not None:
+        return [a for a in wanted if a in present]
+    return sorted(present)
 
 
 def get_object_columns(butler, patch_dataid: dict, skymap: str) -> list[str]:
@@ -148,14 +162,26 @@ def get_object_columns(butler, patch_dataid: dict, skymap: str) -> list[str]:
         return cols
 
 
-def probe_object_schema(butler, patch_dataid: dict, skymap: str, bands: list[str]) -> tuple[list[str], list[str]]:
+def probe_object_schema(
+    butler,
+    patch_dataid: dict,
+    skymap: str,
+    bands: list[str],
+    wanted: list[str] | None = None,
+) -> tuple[list[str], list[str]]:
     """Inspect the ``object`` schema (columns only, no row data loaded).
+
+    Parameters
+    ----------
+    wanted : list of str, optional
+        Curated set of estimators to keep (e.g. :data:`DEFAULT_CALCULATORS`). When
+        given, only these are loaded/converted — this is what keeps the catalogue
+        small. When ``None`` every estimator in the schema is used (dozens).
 
     Returns
     -------
     calculators : list of str
-        Flux algorithms available for the requested bands (e.g.
-        ``["cModel", "gaap1p0", "kron", "psf", "sersic", ...]``).
+        Flux algorithms that will be used, for the requested bands.
     load_columns : list of str
         The exact subset of columns to pull from the Butler: the id/position
         columns, the primary flag, and every ``<band>_<algo>Flux``,
@@ -164,18 +190,19 @@ def probe_object_schema(butler, patch_dataid: dict, skymap: str, bands: list[str
     Raises
     ------
     RuntimeError
-        If the ``object`` table exposes no per-band flux columns at all (in which
-        case magnitudes cannot be derived from this dataset).
+        If none of the requested estimators expose per-band flux columns (in
+        which case magnitudes cannot be derived from this dataset).
     """
     dataid = {"skymap": skymap, **patch_dataid}
     all_cols = get_object_columns(butler, patch_dataid, skymap)
 
-    calculators = discover_calculators(all_cols, bands)
+    calculators = discover_calculators(all_cols, bands, wanted=wanted)
     if not calculators:
+        available = discover_calculators(all_cols, bands)
         raise RuntimeError(
-            "No '<band>_<algo>Flux' columns found in the 'object' table for "
-            f"dataId={dataid}. Magnitudes cannot be derived from this dataset. "
-            f"First 30 columns available: {all_cols[:30]}"
+            "None of the requested estimators have '<band>_<algo>Flux' columns in "
+            f"the 'object' table for dataId={dataid}. "
+            f"wanted={wanted}; estimators actually present: {available[:40]}"
         )
 
     colset = set(all_cols)
@@ -292,22 +319,48 @@ def fluxes_to_mags(df: pd.DataFrame, calculators: list[str], bands: list[str]) -
 # ---------------------------------------------------------------------------
 # Assemble the final wide catalogue
 # ---------------------------------------------------------------------------
-def build_catalog(df: pd.DataFrame, calculators: list[str], bands: list[str]) -> pd.DataFrame:
-    """Order the columns as id/position, then per (band, algo) mag/err + raw flux.
+def build_catalog(
+    df: pd.DataFrame,
+    calculators: list[str],
+    bands: list[str],
+    keep_fluxes: bool = False,
+) -> pd.DataFrame:
+    """Order and select the output columns.
 
-    The output keeps everything (magnitudes, errors, raw fluxes, flags) but in a
-    predictable, human-readable column order.
+    Always keeps id/position and, per (band, algo), the magnitude and its error.
+    When ``keep_fluxes`` is True the raw ``Flux`` / ``FluxErr`` / ``Flux_flag``
+    columns are also kept; by default they are dropped, which roughly halves the
+    on-disk size. Any other carried columns (e.g. the primary flag) are dropped.
     """
+    suffixes = ("_mag", "_magErr")
+    if keep_fluxes:
+        suffixes = suffixes + ("Flux", "FluxErr", "Flux_flag")
     ordered: list[str] = [c for c in ID_COLUMNS if c in df.columns]
     for band in bands:
         for algo in calculators:
-            for suffix in ("_mag", "_magErr", "Flux", "FluxErr", "Flux_flag"):
+            for suffix in suffixes:
                 col = f"{band}_{algo}{suffix}"
                 if col in df.columns:
                     ordered.append(col)
-    # keep any remaining carried columns (e.g. the primary flag) at the end
-    ordered += [c for c in df.columns if c not in ordered]
     return df[ordered]
+
+
+# ---------------------------------------------------------------------------
+# Spatial selection
+# ---------------------------------------------------------------------------
+def angular_sep_deg(ra: np.ndarray, dec: np.ndarray, ra0: float, dec0: float) -> np.ndarray:
+    """Great-circle separation (degrees) between (ra, dec) arrays and a centre.
+
+    RA/Dec in degrees. Uses the haversine formula (robust at small separations).
+    """
+    ra_r = np.radians(np.asarray(ra, dtype=float))
+    dec_r = np.radians(np.asarray(dec, dtype=float))
+    ra0_r = np.radians(ra0)
+    dec0_r = np.radians(dec0)
+    dphi = dec_r - dec0_r
+    dlam = ra_r - ra0_r
+    a = np.sin(dphi / 2.0) ** 2 + np.cos(dec0_r) * np.cos(dec_r) * np.sin(dlam / 2.0) ** 2
+    return np.degrees(2.0 * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0))))
 
 
 # ---------------------------------------------------------------------------
@@ -340,7 +393,14 @@ def stream_field_catalog(
     bands: list[str],
     out_dir: str,
     field: str,
+    center: "tuple[float, float] | None" = None,
+    radius_deg: "float | None" = None,
+    select_band: "str | None" = None,
+    select_algo: str = "cModel",
+    mag_min: "float | None" = None,
+    mag_max: "float | None" = None,
     primary_only: bool = True,
+    keep_fluxes: bool = False,
     downcast: bool = True,
     write_csv: bool = False,
     tmp_stage: bool = True,
@@ -348,10 +408,21 @@ def stream_field_catalog(
     """Build the field catalogue patch-by-patch, streaming rows straight to disk.
 
     This is the memory-safe path: at most one patch's ``object`` table is held in
-    RAM at any time. Each patch is loaded (needed columns only), primary-cut,
-    converted to magnitudes, ordered, optionally downcast to float32, and appended
-    as a row group to a single Parquet file via ``pyarrow.parquet.ParquetWriter``.
-    The full catalogue is therefore never materialised in memory.
+    RAM at any time. Each patch is loaded (needed columns only), then reduced by a
+    sequence of cuts before being appended to the Parquet file:
+
+    1. ``primary_only`` -> keep ``detect_isPrimary`` detections;
+    2. fluxes converted to magnitudes;
+    3. **radius cut** -> keep objects within ``radius_deg`` of ``center`` (ICRS
+       degrees), if both are given -- this restricts the overlapping patches to the
+       actual field;
+    4. **magnitude cut** -> keep objects whose ``{select_band}_{select_algo}_mag``
+       is finite and within ``[mag_min, mag_max]`` -- drops the huge tail of faint
+       noise detections;
+    5. ``build_catalog`` -> keep only mag + magErr per (band, algo) unless
+       ``keep_fluxes``.
+
+    The full catalogue is never materialised in memory.
 
     Returns
     -------
@@ -384,6 +455,25 @@ def stream_field_catalog(
         write_parquet_path = parquet_path
         write_csv_path = csv_path
 
+    # Column used for the magnitude cut, if requested.
+    do_mag_cut = (mag_min is not None) or (mag_max is not None)
+    sel_col = None
+    if do_mag_cut:
+        sband = select_band if select_band is not None else ("i" if "i" in bands else bands[0])
+        if select_algo in calculators and sband in bands:
+            sel_col = f"{sband}_{select_algo}_mag"
+            log.info("Magnitude cut on %s: [%s, %s]", sel_col, mag_min, mag_max)
+        else:
+            log.warning(
+                "Magnitude cut requested but selection estimator '%s'/band '%s' "
+                "is not available; skipping the magnitude cut.",
+                select_algo,
+                sband,
+            )
+    do_radius_cut = (center is not None) and (radius_deg is not None)
+    if do_radius_cut:
+        log.info("Radius cut: objects within %.3f deg of (%.4f, %+.4f)", radius_deg, center[0], center[1])
+
     writer: "pq.ParquetWriter | None" = None
     master_cols: list[str] | None = None
     n_written = 0
@@ -406,7 +496,26 @@ def stream_field_catalog(
                 df = df[df[PRIMARY_FLAG]].copy()
 
             fluxes_to_mags(df, calculators, bands)
-            df = build_catalog(df, calculators, bands)
+
+            # Radius cut: restrict overlapping patches to the actual field.
+            if do_radius_cut and {"coord_ra", "coord_dec"}.issubset(df.columns):
+                sep = angular_sep_deg(df["coord_ra"].to_numpy(), df["coord_dec"].to_numpy(), center[0], center[1])
+                df = df[sep <= radius_deg]
+
+            # Magnitude cut: drop the faint noise tail (and any saturated bright).
+            if sel_col is not None and sel_col in df.columns:
+                m = df[sel_col].to_numpy()
+                keep = np.isfinite(m)
+                if mag_min is not None:
+                    keep &= m >= mag_min
+                if mag_max is not None:
+                    keep &= m <= mag_max
+                df = df[keep]
+
+            if len(df) == 0:
+                continue
+
+            df = build_catalog(df, calculators, bands, keep_fluxes=keep_fluxes)
             if downcast:
                 df = downcast_floats(df)
 
