@@ -550,11 +550,15 @@ def stream_field_catalog(
             if do_snr_cut:
                 log.info("S/N cut: %s <= %.3f mag (S/N >~ %.1f)", sel_err_col, max_magerr, 1.0857 / max_magerr)
         else:
-            log.warning(
-                "Magnitude/SN cut requested but selection estimator '%s'/band '%s' "
-                "is not available; skipping those cuts.",
-                select_algo,
-                sband,
+            # Fail loudly rather than silently writing the whole unfiltered
+            # catalogue: a requested magnitude/S-N cut that cannot be applied is a
+            # configuration error, not something to skip.
+            raise ValueError(
+                f"Magnitude/S-N cut requested but the selection estimator "
+                f"'{select_algo}' / band '{sband}' is not available "
+                f"(available estimators: {calculators}; bands: {bands}). "
+                "Set SELECT_BAND/SELECT_ALGO to an available combination, or "
+                "disable the cut (mag_min=mag_max=max_magerr=None)."
             )
     do_radius_cut = (center is not None) and (radius_deg is not None)
     if do_radius_cut:
@@ -636,7 +640,13 @@ def stream_field_catalog(
             att["radius"] += len(df)
 
             # Magnitude cut: drop the faint noise tail (and any saturated bright).
-            if do_mag_cut and sel_col is not None and sel_col in df.columns:
+            if do_mag_cut:
+                if sel_col not in df.columns:
+                    raise ValueError(
+                        f"Magnitude cut column '{sel_col}' was not produced for patch "
+                        f"{patch}; cannot apply the magnitude cut. Check that "
+                        f"'{sband}_{select_algo}Flux'/'FluxErr' exist in the object table."
+                    )
                 m = df[sel_col].to_numpy()
                 keep = np.isfinite(m)
                 if mag_min is not None:
@@ -647,7 +657,12 @@ def stream_field_catalog(
             att["mag"] += len(df)
 
             # S/N cut: keep only well-measured objects (small magnitude error).
-            if do_snr_cut and sel_err_col is not None and sel_err_col in df.columns:
+            if do_snr_cut:
+                if sel_err_col not in df.columns:
+                    raise ValueError(
+                        f"S/N cut column '{sel_err_col}' was not produced for patch "
+                        f"{patch}; cannot apply the S/N cut."
+                    )
                 e = df[sel_err_col].to_numpy()
                 df = df[np.isfinite(e) & (e <= max_magerr)]
             att["snr"] += len(df)

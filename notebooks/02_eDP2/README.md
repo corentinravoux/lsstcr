@@ -37,6 +37,20 @@ alias and collection on the RSP (`butler.collections.query('*')`) — those stri
 are the only things to confirm; all cuts and the streaming/memory handling carry
 over unchanged.
 
+## The magnitude cut (important)
+
+The magnitude / S-N cut acts on the **selection band + estimator only**
+(`SELECT_BAND` / `SELECT_ALGO`, e.g. `i` / `cModel`). Other-band magnitudes in the
+output are intentionally left unrestricted so you keep colours — so seeing e.g.
+`r_psf_mag` values outside `[MAG_MIN, MAG_MAX]` is expected, not a broken cut.
+
+Both notebooks now guard against the real failure mode: if the cut cannot be
+applied (selection estimator/band absent), the Butler engine **raises** and the
+TAP query **errors** — neither will silently pass the full unfiltered catalogue
+(which was the cause of the earlier bloated counts). Each notebook has a
+**verification cell** that prints the selection-band magnitude range and asserts
+it is within the requested cut.
+
 ## eDP2 schema notes
 
 Object columns match DP1: per-band `<band>_psfFlux`, `_cModelFlux`, `_kronFlux`,
