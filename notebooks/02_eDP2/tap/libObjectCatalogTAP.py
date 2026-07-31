@@ -49,6 +49,11 @@ ID_COLUMNS = ["objectId", "coord_ra", "coord_dec", "tract", "patch"]
 # here (unlike the Butler path); GaaP 1.0" is the recommended colour flux.
 DEFAULT_CALCULATORS = ["psf", "cModel", "kron", "gaap1p0"]
 
+# Estimators for which the catalogue provides AB magnitude columns
+# (<band>_psfMag, <band>_cModelMag). For these the cut and the output use the
+# catalogue Mag/MagErr directly; other estimators are converted from flux.
+MAG_ESTIMATORS = {"psf", "cModel"}
+
 # DP1/DP2-recommended base quality flags (True/1 = bad -> require = 0), band-prefixed.
 DEFAULT_QUALITY_FLAGS = [
     "psfFlux_flag",
@@ -103,12 +108,17 @@ def build_object_query(
     flux thresholds on ``{select_band}_{select_algo}Flux`` so no server SQL
     function is needed. Star/galaxy: ``extendedness`` in {None, "star", "galaxy"}.
     """
-    # SELECT: ids + per (band, estimator) flux + error (mags computed client-side).
+    # SELECT: ids + per (band, estimator) flux+error, the catalogue Mag/MagErr
+    # where they exist (psf, cModel), and the per-band input visit count.
     cols = list(ID_COLUMNS)
     for b in bands:
         for a in calculators:
             cols.append(f"{b}_{a}Flux")
             cols.append(f"{b}_{a}FluxErr")
+            if a in MAG_ESTIMATORS:
+                cols.append(f"{b}_{a}Mag")
+                cols.append(f"{b}_{a}MagErr")
+        cols.append(f"{b}_inputCount")
     select = "SELECT " + (f"TOP {maxrec} " if maxrec else "") + ", ".join(cols)
 
     # WHERE: cone + quality flags + extendedness + flux-space mag/SN cuts.
@@ -127,15 +137,22 @@ def build_object_query(
     if extendedness in ("star", "galaxy"):
         where.append(f"{select_band}_extendedness = {0 if extendedness == 'star' else 1}")
 
+    # Magnitude / S-N cuts. When the selection estimator has a catalogue Mag
+    # column (psf, cModel) cut on it directly; otherwise translate to flux space
+    # (mag <-> flux is monotonic) so no server function is needed.
     sel_flux = f"{select_band}_{select_algo}Flux"
     sel_err = f"{select_band}_{select_algo}FluxErr"
-    if mag_max is not None:  # fainter limit: flux >= flux(mag_max)
-        where.append(f"{sel_flux} >= {mag_to_flux_njy(mag_max):.6g}")
-    if mag_min is not None:  # brighter limit: flux <= flux(mag_min)
-        where.append(f"{sel_flux} <= {mag_to_flux_njy(mag_min):.6g}")
-    if max_magerr is not None:  # S/N >= 1.0857/max_magerr
-        snr_min = 1.0857 / max_magerr
-        where.append(f"{sel_flux} >= {snr_min:.4f} * {sel_err}")
+    sel_mag = f"{select_band}_{select_algo}Mag"
+    sel_magerr = f"{select_band}_{select_algo}MagErr"
+    use_mag = select_algo in MAG_ESTIMATORS
+    if mag_max is not None:
+        where.append(f"{sel_mag} <= {mag_max}" if use_mag else f"{sel_flux} >= {mag_to_flux_njy(mag_max):.6g}")
+    if mag_min is not None:
+        where.append(f"{sel_mag} >= {mag_min}" if use_mag else f"{sel_flux} <= {mag_to_flux_njy(mag_min):.6g}")
+    if max_magerr is not None:
+        where.append(
+            f"{sel_magerr} <= {max_magerr}" if use_mag else f"{sel_flux} >= {1.0857 / max_magerr:.4f} * {sel_err}"
+        )
 
     adql = f"{select}\nFROM {table}\nWHERE " + "\n  AND ".join(where)
     return adql
@@ -155,22 +172,36 @@ def to_magnitudes(
     ordered = [c for c in ID_COLUMNS if c in df.columns]
     for b in bands:
         for a in calculators:
+            out_m, out_e = f"{b}_{a}_mag", f"{b}_{a}_magErr"
+            cat_m, cat_e = f"{b}_{a}Mag", f"{b}_{a}MagErr"
             fcol, ecol = f"{b}_{a}Flux", f"{b}_{a}FluxErr"
-            if fcol not in df.columns or ecol not in df.columns:
+            if cat_m in df.columns:
+                # authoritative catalogue magnitude (psf, cModel)
+                df[out_m] = df[cat_m].to_numpy(dtype=float).astype(np.float32)
+                if cat_e in df.columns:
+                    df[out_e] = df[cat_e].to_numpy(dtype=float).astype(np.float32)
+                else:
+                    df[out_e] = np.nan
+            elif fcol in df.columns and ecol in df.columns:
+                # compute from nanojansky flux (kron, gaap, ...)
+                f = df[fcol].to_numpy(dtype=float)
+                e = df[ecol].to_numpy(dtype=float)
+                good = np.isfinite(f) & (f > 0)
+                mag = np.full(f.shape, np.nan)
+                mag[good] = -2.5 * np.log10(f[good]) + AB_ZP_NJY
+                magerr = np.full(f.shape, np.nan)
+                ge = good & np.isfinite(e)
+                magerr[ge] = (2.5 / np.log(10.0)) * e[ge] / f[ge]
+                df[out_m] = mag.astype(np.float32)
+                df[out_e] = magerr.astype(np.float32)
+            else:
                 continue
-            f = df[fcol].to_numpy(dtype=float)
-            e = df[ecol].to_numpy(dtype=float)
-            good = np.isfinite(f) & (f > 0)
-            mag = np.full(f.shape, np.nan)
-            mag[good] = -2.5 * np.log10(f[good]) + AB_ZP_NJY
-            magerr = np.full(f.shape, np.nan)
-            ge = good & np.isfinite(e)
-            magerr[ge] = (2.5 / np.log(10.0)) * e[ge] / f[ge]
-            df[f"{b}_{a}_mag"] = mag.astype(np.float32)
-            df[f"{b}_{a}_magErr"] = magerr.astype(np.float32)
-            ordered += [f"{b}_{a}_mag", f"{b}_{a}_magErr"]
-            if keep_fluxes:
+            ordered += [out_m, out_e]
+            if keep_fluxes and fcol in df.columns:
                 ordered += [fcol, ecol]
+        ic = f"{b}_inputCount"  # per-band number of input visits/images
+        if ic in df.columns:
+            ordered.append(ic)
     return df[ordered]
 
 

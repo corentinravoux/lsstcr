@@ -108,7 +108,14 @@ and kept estimator, plus `objectId`, `coord_ra`, `coord_dec`, `tract`, `patch`
 (raw fluxes too if `KEEP_FLUXES=True`; `.csv` too if `WRITE_CSV=True`).
 Diagnostic figures in `figs_objectcat_<FIELD>/`.
 
-Magnitudes are AB, converted from the calibrated nanojansky fluxes via
-`m = -2.5*log10(f_nJy) + 31.4`.
+Magnitudes are AB. For **psf** and **cModel** the catalogue's own
+`<band>_psfMag` / `<band>_cModelMag` (and `MagErr`) are used directly, and the
+magnitude / S-N cut acts on them (default `i_cModelMag`). Kron/GaaP have no
+catalogue Mag column, so they are converted from the nanojansky flux via
+`m = -2.5*log10(f_nJy) + 31.4` (same zeropoint as `scisql_nanojanskyToAbMag`). Each
+band's **`<band>_inputCount`** (number of input visits/images) is included.
+
+See [`../../../docs/2026-07-20-code-review-vs-lsst-docs.md`](../../../docs/2026-07-20-code-review-vs-lsst-docs.md)
+for the full documentation-grounded review.
 
 Design: [`../../../docs/2026-07-16-coadd-object-magnitude-catalog-design.md`](../../../docs/2026-07-16-coadd-object-magnitude-catalog-design.md).

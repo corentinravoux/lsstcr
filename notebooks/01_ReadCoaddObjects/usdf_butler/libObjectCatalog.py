@@ -327,10 +327,16 @@ def probe_object_schema(
             load_columns.append(extra)
     for band in bands:
         for algo in calculators:
-            for suffix in ("Flux", "FluxErr", "Flux_flag"):
+            # Flux/err/flag plus the catalogue's own AB magnitude columns
+            # (present for psf and cModel only; Mag/MagErr are used directly
+            # instead of recomputing from flux when available).
+            for suffix in ("Flux", "FluxErr", "Flux_flag", "Mag", "MagErr"):
                 col = f"{band}_{algo}{suffix}"
                 if col in colset:
                     load_columns.append(col)
+        # per-band number of input visits/images contributing to the coadd
+        if f"{band}_inputCount" in colset:
+            load_columns.append(f"{band}_inputCount")
 
     # De-duplicate (a quality flag such as "<band>_psfFlux_flag" can also be an
     # estimator's Flux_flag); duplicate names would produce a 2-D column on read.
@@ -416,23 +422,45 @@ def flux_to_mag(flux_njy: np.ndarray, flux_err_njy: np.ndarray) -> tuple[np.ndar
 
 
 def fluxes_to_mags(df: pd.DataFrame, calculators: list[str], bands: list[str]) -> pd.DataFrame:
-    """Add ``{band}_{algo}_mag`` and ``{band}_{algo}_magErr`` columns in place.
+    """Add ``{band}_{algo}_mag`` / ``{band}_{algo}_magErr`` columns in place.
 
-    Only (band, algo) pairs whose flux + error columns are present are converted.
+    Preference order for each (band, algo):
+
+    1. Use the catalogue's own AB magnitude columns ``{band}_{algo}Mag`` /
+       ``{band}_{algo}MagErr`` when present (LSST provides these for psf and
+       cModel). These are the authoritative values — no recomputation.
+    2. Otherwise compute from the nanojansky flux (kron, gaap, ... have no Mag
+       column): ``m = -2.5*log10(f_nJy) + 31.4``.
+
     Returns the same dataframe for convenience.
     """
-    n_added = 0
+    n_cat = 0
+    n_calc = 0
     for band in bands:
         for algo in calculators:
+            out_m = f"{band}_{algo}_mag"
+            out_e = f"{band}_{algo}_magErr"
+            cat_m = f"{band}_{algo}Mag"
+            cat_e = f"{band}_{algo}MagErr"
             fcol = f"{band}_{algo}Flux"
             ecol = f"{band}_{algo}FluxErr"
-            if fcol not in df.columns or ecol not in df.columns:
-                continue
-            mag, magerr = flux_to_mag(df[fcol].to_numpy(), df[ecol].to_numpy())
-            df[f"{band}_{algo}_mag"] = mag
-            df[f"{band}_{algo}_magErr"] = magerr
-            n_added += 1
-    log.info("Converted %d (band, calculator) flux pairs to magnitudes", n_added)
+            if cat_m in df.columns:
+                # authoritative catalogue magnitude (+ error)
+                df[out_m] = df[cat_m].to_numpy(dtype=float)
+                if cat_e in df.columns:
+                    df[out_e] = df[cat_e].to_numpy(dtype=float)
+                elif fcol in df.columns and ecol in df.columns:
+                    _, magerr = flux_to_mag(df[fcol].to_numpy(), df[ecol].to_numpy())
+                    df[out_e] = magerr
+                else:
+                    df[out_e] = np.nan
+                n_cat += 1
+            elif fcol in df.columns and ecol in df.columns:
+                mag, magerr = flux_to_mag(df[fcol].to_numpy(), df[ecol].to_numpy())
+                df[out_m] = mag
+                df[out_e] = magerr
+                n_calc += 1
+    log.info("Magnitudes: %d from catalogue Mag columns, %d computed from flux", n_cat, n_calc)
     return df
 
 
@@ -462,6 +490,9 @@ def build_catalog(
                 col = f"{band}_{algo}{suffix}"
                 if col in df.columns:
                     ordered.append(col)
+        ic = f"{band}_inputCount"  # per-band number of input visits/images
+        if ic in df.columns:
+            ordered.append(ic)
     return df[ordered]
 
 
@@ -471,7 +502,8 @@ def expected_output_columns(calculators: list[str], bands: list[str], keep_fluxe
     Used as the master schema when streaming, so every patch is reindexed to the
     same columns even when some tracts lack a band (missing values become NaN) —
     this is what lets a band present in only some tracts still appear in the
-    catalogue rather than being silently dropped.
+    catalogue rather than being silently dropped. Includes per-band
+    ``{band}_inputCount`` (visit/input count).
     """
     suffixes = ("_mag", "_magErr")
     if keep_fluxes:
@@ -481,6 +513,7 @@ def expected_output_columns(calculators: list[str], bands: list[str], keep_fluxe
         for algo in calculators:
             for suffix in suffixes:
                 cols.append(f"{band}_{algo}{suffix}")
+        cols.append(f"{band}_inputCount")
     return cols
 
 
@@ -750,6 +783,10 @@ def stream_field_catalog(
             # (columns for bands absent in this patch's tract become NaN), then
             # downcast so those NaN-filled columns share the float32 dtype too.
             df = df.reindex(columns=master_cols)
+            # inputCount is integer but becomes NaN where a tract lacks it; make it
+            # uniformly float32 so every row group has the same schema.
+            for ic in [c for c in df.columns if c.endswith("_inputCount")]:
+                df[ic] = df[ic].astype("float32")
             if downcast:
                 df = downcast_floats(df)
 
