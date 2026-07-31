@@ -199,26 +199,35 @@ def discover_calculators(columns: list[str], bands: list[str], wanted: list[str]
     return sorted(present)
 
 
-def get_object_columns(butler, patch_dataid: dict, skymap: str) -> list[str]:
-    """Return the column names of the ``object`` table *without* reading the rows.
+def object_dataid(skymap: str, ref: dict) -> dict:
+    """Build the ``object`` dataId. The ``object`` table is dimensioned by
+    ``{skymap, tract}`` (one table per tract, not per patch), so only the tract of
+    *ref* is used; any ``patch`` key is ignored."""
+    return {"skymap": skymap, "tract": ref["tract"]}
 
-    Tries the schema-only ``object.columns`` derived component first (no row data
-    is materialised); falls back to reading a single patch and taking its columns
-    (immediately released) if that component is unavailable.
+
+def get_object_columns(butler, ref: dict, skymap: str) -> list[str]:
+    """Return the column names of a tract's ``object`` table without reading rows.
+
+    Tries the schema-only ``object.columns`` derived component first; falls back to
+    reading the tract table and taking its columns. Raises (propagates
+    ``DatasetNotFoundError``) if the tract has no ``object`` table at all.
     """
-    dataid = {"skymap": skymap, **patch_dataid}
+    dataid = object_dataid(skymap, ref)
     try:
         cols = butler.get("object.columns", dataId=dataid)
         return [str(c) for c in list(cols)]
-    except Exception as exc:  # noqa: BLE001 - fall back to a full read of one patch
-        log.info("object.columns component unavailable (%s); reading one patch for schema", exc)
-        df = butler.get("object", dataId=dataid)
-        if not isinstance(df, pd.DataFrame):
-            df = df.to_pandas()
-        cols = list(df.columns)
-        del df
-        gc.collect()
-        return cols
+    except Exception:  # noqa: BLE001 - component often unavailable; read the table instead
+        pass
+    # Fall back to reading the tract table's columns. If the tract has no object
+    # table this raises (DatasetNotFoundError) and the caller skips the tract.
+    df = butler.get("object", dataId=dataid)
+    if not isinstance(df, pd.DataFrame):
+        df = df.to_pandas()
+    cols = list(df.columns)
+    del df
+    gc.collect()
+    return cols
 
 
 def _one_patch_per_tract(patches: list[dict]) -> list[dict]:
@@ -272,12 +281,22 @@ def probe_object_schema(
         If none of the requested estimators expose per-band flux columns (in
         which case magnitudes cannot be derived from this dataset).
     """
-    dataid = {"skymap": skymap, **patch_dataid}
     if union_patches:
         reps = _one_patch_per_tract(union_patches)
-        colsets = [set(get_object_columns(butler, p, skymap)) for p in reps]
-        all_cols = sorted(set().union(*colsets)) if colsets else []
-        log.info("Union schema probe over %d tract(s): %d distinct columns", len(reps), len(all_cols))
+        colsets = []
+        for p in reps:
+            try:
+                colsets.append(set(get_object_columns(butler, p, skymap)))
+            except Exception as exc:  # noqa: BLE001 - tract may have no object table
+                log.warning("tract %s: no object table (%s)", p["tract"], type(exc).__name__)
+        if not colsets:
+            raise RuntimeError(
+                "No 'object' table found for any tract of the field "
+                f"(tracts tried: {[p['tract'] for p in reps]}). The field may have no "
+                "object catalogue in this release, or the collections are wrong."
+            )
+        all_cols = sorted(set().union(*colsets))
+        log.info("Union schema probe: %d/%d tract(s) have object, %d distinct columns", len(colsets), len(reps), len(all_cols))
     else:
         all_cols = get_object_columns(butler, patch_dataid, skymap)
 
@@ -345,12 +364,13 @@ def load_objects(
     """
     frames: list[pd.DataFrame] = []
     n_total = 0
-    for i, patch in enumerate(patches):
-        dataid = {"skymap": skymap, **patch}
+    tract_refs = _one_patch_per_tract(patches)  # object is per-tract; read each once
+    for i, ref in enumerate(tract_refs):
+        dataid = object_dataid(skymap, ref)
         try:
             df = butler.get("object", dataId=dataid, parameters={"columns": load_columns})
-        except Exception as exc:  # noqa: BLE001 - report and skip missing patches
-            log.warning("  patch %s: could not load object table: %s", patch, exc)
+        except Exception as exc:  # noqa: BLE001 - tract may have no object table
+            log.warning("  tract %s: no object table (%s); skipping", ref["tract"], type(exc).__name__)
             continue
         if not isinstance(df, pd.DataFrame):
             df = df.to_pandas()
@@ -358,15 +378,14 @@ def load_objects(
         if primary_only and PRIMARY_FLAG in df.columns:
             df = df[df[PRIMARY_FLAG]].copy()
         frames.append(df)
-        if i % 10 == 0 or i == len(patches) - 1:
-            log.info("  loaded patch %d/%d  (tract=%s patch=%s, %d rows)", i + 1, len(patches), patch["tract"], patch["patch"], len(df))
+        log.info("  loaded tract %d/%d (tract=%s, %d rows)", i + 1, len(tract_refs), ref["tract"], len(df))
 
     if not frames:
-        raise RuntimeError("No object tables could be loaded for any patch of the field.")
+        raise RuntimeError("No object tables could be loaded for any tract of the field.")
 
     cat = pd.concat(frames, ignore_index=True)
     log.info(
-        "Loaded %d objects (%d before primary cut) across %d patches",
+        "Loaded %d objects (%d before primary cut) across %d tract(s)",
         len(cat),
         n_total,
         len(frames),
@@ -553,7 +572,7 @@ def stream_field_catalog(
     -------
     dict
         ``{"parquet": path, "csv": path|None, "n_objects": int, "n_seen": int,
-        "n_patches": int}``.
+        "n_tracts": int, "n_patches": int (alias), "attrition": dict}``.
     """
     import shutil
     import tempfile
@@ -622,24 +641,30 @@ def stream_field_catalog(
     master_cols: list[str] = expected_output_columns(calculators, bands, keep_fluxes=keep_fluxes)
     n_written = 0
     n_seen = 0
-    n_patches = 0
-    # attrition counters (aggregated across patches)
+    n_tracts = 0
+    # attrition counters (aggregated across tracts)
     att = {"primary": 0, "sky": 0, "flags": 0, "ext": 0, "radius": 0, "mag": 0, "snr": 0}
     primary_warned = False
     flags_missing_warned = False
 
+    # The 'object' table is dimensioned by {skymap, tract} (one table per tract),
+    # so we iterate over distinct tracts and read each once. Iterating per patch
+    # would re-read (and duplicate) the whole tract table for every patch.
+    tract_refs = _one_patch_per_tract(patches)
+    log.info("Reading 'object' for %d tract(s): %s", len(tract_refs), [t["tract"] for t in tract_refs])
+
     try:
-        for i, patch in enumerate(patches):
-            dataid = {"skymap": skymap, **patch}
+        for i, ref in enumerate(tract_refs):
+            dataid = object_dataid(skymap, ref)
             try:
                 df = butler.get("object", dataId=dataid, parameters={"columns": load_columns})
-            except Exception:  # noqa: BLE001 - a tract may lack some columns (e.g. an unobserved band)
+            except Exception:  # noqa: BLE001 - tract may lack some columns, or have no object table
                 try:
-                    have = set(get_object_columns(butler, patch, skymap))
+                    have = set(get_object_columns(butler, ref, skymap))
                     cols_here = [c for c in load_columns if c in have]
                     df = butler.get("object", dataId=dataid, parameters={"columns": cols_here})
-                except Exception as exc:  # noqa: BLE001 - report and skip unreadable patches
-                    log.warning("  patch %s: could not load object table: %s", patch, exc)
+                except Exception as exc:  # noqa: BLE001 - no object table for this tract; skip
+                    log.warning("  tract %s: no object table (%s); skipping", ref["tract"], type(exc).__name__)
                     continue
             if not isinstance(df, pd.DataFrame):
                 df = df.to_pandas()
@@ -736,20 +761,18 @@ def stream_field_catalog(
             writer.write_table(table)
 
             if write_csv:
-                df.to_csv(write_csv_path, mode="a", header=(n_patches == 0), index=False)
+                df.to_csv(write_csv_path, mode="a", header=(n_tracts == 0), index=False)
 
             n_written += len(df)
-            n_patches += 1
-            if i % 5 == 0 or i == len(patches) - 1:
-                log.info(
-                    "  patch %d/%d  tract=%s patch=%s  +%d objects  (total %d)",
-                    i + 1,
-                    len(patches),
-                    patch["tract"],
-                    patch["patch"],
-                    len(df),
-                    n_written,
-                )
+            n_tracts += 1
+            log.info(
+                "  tract %d/%d  tract=%s  +%d objects  (total %d)",
+                i + 1,
+                len(tract_refs),
+                ref["tract"],
+                len(df),
+                n_written,
+            )
 
             del df, table
             gc.collect()
@@ -760,7 +783,10 @@ def stream_field_catalog(
     if n_written == 0:
         if tmp_dir is not None:
             shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise RuntimeError("No objects were written for any patch of the field.")
+        raise RuntimeError(
+            "No objects were written: none of the field's tracts have an 'object' "
+            "table (or all objects were cut). Check field/collections."
+        )
 
     # Move the finished catalogue from scratch to its final location.
     if tmp_dir is not None:
@@ -769,7 +795,7 @@ def stream_field_catalog(
             shutil.move(write_csv_path, csv_path)
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    log.info("Streamed catalogue: %d objects across %d patches", n_written, n_patches)
+    log.info("Streamed catalogue: %d objects across %d tract(s)", n_written, n_tracts)
     log.info(
         "Attrition:  loaded %d -> primary %d -> non-sky %d -> flags %d -> ext %d "
         "-> in-radius %d -> mag %d -> SN %d",
@@ -790,7 +816,8 @@ def stream_field_catalog(
         "csv": csv_path,
         "n_objects": n_written,
         "n_seen": n_seen,
-        "n_patches": n_patches,
+        "n_tracts": n_tracts,
+        "n_patches": n_tracts,  # back-compat alias (now counts tracts)
         "attrition": att,
     }
 

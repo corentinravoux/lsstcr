@@ -13,6 +13,16 @@ GaaP, Sérsic, aperture, calib, …).
 | `02_XMMLSS_FullScan.ipynb` | Diagnostic sibling: pulls a thin field (XMM-LSS) with **no selection cuts** and reports per-band coverage — the notebook to answer "where is band X?". |
 | `libObjectCatalog.py` | Reusable engine: patch selection, schema-only probe, **streaming** flux→mag build, disk-based diagnostics. |
 
+### `object` is a per-tract table
+
+The `object` dataset is dimensioned `{skymap, tract}` — **one table per tract**, not
+per patch. The engine iterates over distinct tracts and reads each `object` table
+**once** (a tract with no object table, e.g. a thin field like XMM-LSS, is skipped
+with a warning). Iterating per patch would re-read and **duplicate** every object
+once per patch in its tract. Per-object `patch`/`tract` are still columns in the
+output; `find_field_patches` is used only to determine which tracts overlap the
+field.
+
 ### Heterogeneous per-tract coverage (e.g. a band in only some tracts)
 
 eDP2 object tables can differ **per tract** — a band coadd may exist in one tract
