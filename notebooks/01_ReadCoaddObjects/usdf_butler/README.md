@@ -10,7 +10,22 @@ GaaP, Sérsic, aperture, calib, …).
 | File | Role |
 |---|---|
 | `01_ExtractObjectMagnitudes.ipynb` | Thin driver. Edit only the USER CONFIGURATION cell. |
+| `02_XMMLSS_FullScan.ipynb` | Diagnostic sibling: pulls a thin field (XMM-LSS) with **no selection cuts** and reports per-band coverage — the notebook to answer "where is band X?". |
 | `libObjectCatalog.py` | Reusable engine: patch selection, schema-only probe, **streaming** flux→mag build, disk-based diagnostics. |
+
+### Heterogeneous per-tract coverage (e.g. a band in only some tracts)
+
+eDP2 object tables can differ **per tract** — a band coadd may exist in one tract
+of a field but not another. Two engine features handle this so a band is not
+silently lost:
+
+- `probe_object_schema(..., union_patches=patches)` probes the **union** of columns
+  across one patch per distinct tract (not just `patches[0]`), so a band present in
+  *any* tract is kept.
+- `stream_field_catalog` loads each patch with the intersection of its own columns
+  (a tract missing a band doesn't error), and reindexes every patch to the full
+  output schema (missing bands become NaN). So the catalogue always carries all
+  requested bands, with real values where the coadd exists and NaN elsewhere.
 
 ## Memory
 

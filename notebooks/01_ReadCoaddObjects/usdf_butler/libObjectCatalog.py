@@ -221,6 +221,17 @@ def get_object_columns(butler, patch_dataid: dict, skymap: str) -> list[str]:
         return cols
 
 
+def _one_patch_per_tract(patches: list[dict]) -> list[dict]:
+    """Return one representative patch per distinct tract, preserving order."""
+    seen: set = set()
+    out: list[dict] = []
+    for p in patches:
+        if p["tract"] not in seen:
+            seen.add(p["tract"])
+            out.append(p)
+    return out
+
+
 def probe_object_schema(
     butler,
     patch_dataid: dict,
@@ -228,8 +239,16 @@ def probe_object_schema(
     bands: list[str],
     wanted: list[str] | None = None,
     extra_columns: "list[str] | None" = None,
+    union_patches: "list[dict] | None" = None,
 ) -> tuple[list[str], list[str]]:
     """Inspect the ``object`` schema (columns only, no row data loaded).
+
+    By default the schema is read from the single ``patch_dataid``. eDP2 object
+    tables can differ **per tract** (a band coadd may exist in one tract of a field
+    but not another). Pass ``union_patches`` (e.g. all the field's patches) to
+    probe the **union** of columns across one patch per distinct tract, so a band
+    present in *any* tract is kept — otherwise a band missing from the first patch
+    would be dropped for the whole field.
 
     Parameters
     ----------
@@ -254,7 +273,13 @@ def probe_object_schema(
         which case magnitudes cannot be derived from this dataset).
     """
     dataid = {"skymap": skymap, **patch_dataid}
-    all_cols = get_object_columns(butler, patch_dataid, skymap)
+    if union_patches:
+        reps = _one_patch_per_tract(union_patches)
+        colsets = [set(get_object_columns(butler, p, skymap)) for p in reps]
+        all_cols = sorted(set().union(*colsets)) if colsets else []
+        log.info("Union schema probe over %d tract(s): %d distinct columns", len(reps), len(all_cols))
+    else:
+        all_cols = get_object_columns(butler, patch_dataid, skymap)
 
     calculators = discover_calculators(all_cols, bands, wanted=wanted)
     if not calculators:
@@ -421,6 +446,25 @@ def build_catalog(
     return df[ordered]
 
 
+def expected_output_columns(calculators: list[str], bands: list[str], keep_fluxes: bool = False) -> list[str]:
+    """The full, tract-independent output column list (ids + every band x algo).
+
+    Used as the master schema when streaming, so every patch is reindexed to the
+    same columns even when some tracts lack a band (missing values become NaN) —
+    this is what lets a band present in only some tracts still appear in the
+    catalogue rather than being silently dropped.
+    """
+    suffixes = ("_mag", "_magErr")
+    if keep_fluxes:
+        suffixes = suffixes + ("Flux", "FluxErr", "Flux_flag")
+    cols = list(ID_COLUMNS)
+    for band in bands:
+        for algo in calculators:
+            for suffix in suffixes:
+                cols.append(f"{band}_{algo}{suffix}")
+    return cols
+
+
 # ---------------------------------------------------------------------------
 # Spatial selection
 # ---------------------------------------------------------------------------
@@ -572,7 +616,10 @@ def stream_field_catalog(
         log.info("Extendedness cut: %s == %s (%s)", extendedness_col, extendedness_value, kind)
 
     writer: "pq.ParquetWriter | None" = None
-    master_cols: list[str] | None = None
+    # Full, tract-independent output schema: every patch is reindexed to this, so a
+    # band present in only some tracts still appears (NaN where absent) instead of
+    # being dropped by whichever patch happened to be written first.
+    master_cols: list[str] = expected_output_columns(calculators, bands, keep_fluxes=keep_fluxes)
     n_written = 0
     n_seen = 0
     n_patches = 0
@@ -586,9 +633,14 @@ def stream_field_catalog(
             dataid = {"skymap": skymap, **patch}
             try:
                 df = butler.get("object", dataId=dataid, parameters={"columns": load_columns})
-            except Exception as exc:  # noqa: BLE001 - report and skip unreadable patches
-                log.warning("  patch %s: could not load object table: %s", patch, exc)
-                continue
+            except Exception:  # noqa: BLE001 - a tract may lack some columns (e.g. an unobserved band)
+                try:
+                    have = set(get_object_columns(butler, patch, skymap))
+                    cols_here = [c for c in load_columns if c in have]
+                    df = butler.get("object", dataId=dataid, parameters={"columns": cols_here})
+                except Exception as exc:  # noqa: BLE001 - report and skip unreadable patches
+                    log.warning("  patch %s: could not load object table: %s", patch, exc)
+                    continue
             if not isinstance(df, pd.DataFrame):
                 df = df.to_pandas()
 
@@ -640,46 +692,41 @@ def stream_field_catalog(
             att["radius"] += len(df)
 
             # Magnitude cut: drop the faint noise tail (and any saturated bright).
+            # (The pre-loop check already raised if the selection estimator/band is
+            # absent everywhere; here a per-tract gap just means those objects have
+            # no selection measurement, so they cannot pass the cut -> drop them.)
             if do_mag_cut:
                 if sel_col not in df.columns:
-                    raise ValueError(
-                        f"Magnitude cut column '{sel_col}' was not produced for patch "
-                        f"{patch}; cannot apply the magnitude cut. Check that "
-                        f"'{sband}_{select_algo}Flux'/'FluxErr' exist in the object table."
-                    )
-                m = df[sel_col].to_numpy()
-                keep = np.isfinite(m)
-                if mag_min is not None:
-                    keep &= m >= mag_min
-                if mag_max is not None:
-                    keep &= m <= mag_max
-                df = df[keep]
+                    df = df.iloc[0:0]
+                else:
+                    m = df[sel_col].to_numpy()
+                    keep = np.isfinite(m)
+                    if mag_min is not None:
+                        keep &= m >= mag_min
+                    if mag_max is not None:
+                        keep &= m <= mag_max
+                    df = df[keep]
             att["mag"] += len(df)
 
             # S/N cut: keep only well-measured objects (small magnitude error).
             if do_snr_cut:
                 if sel_err_col not in df.columns:
-                    raise ValueError(
-                        f"S/N cut column '{sel_err_col}' was not produced for patch "
-                        f"{patch}; cannot apply the S/N cut."
-                    )
-                e = df[sel_err_col].to_numpy()
-                df = df[np.isfinite(e) & (e <= max_magerr)]
+                    df = df.iloc[0:0]
+                else:
+                    e = df[sel_err_col].to_numpy()
+                    df = df[np.isfinite(e) & (e <= max_magerr)]
             att["snr"] += len(df)
 
             if len(df) == 0:
                 continue
 
             df = build_catalog(df, calculators, bands, keep_fluxes=keep_fluxes)
+            # Reindex to the full output schema so every row group is identical
+            # (columns for bands absent in this patch's tract become NaN), then
+            # downcast so those NaN-filled columns share the float32 dtype too.
+            df = df.reindex(columns=master_cols)
             if downcast:
                 df = downcast_floats(df)
-
-            # Freeze the column set on the first non-empty patch so every row
-            # group shares one schema; later patches are reindexed to match.
-            if master_cols is None:
-                master_cols = list(df.columns)
-            else:
-                df = df.reindex(columns=master_cols)
 
             table = pa.Table.from_pandas(df, preserve_index=False)
             if writer is None:
