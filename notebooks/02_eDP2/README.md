@@ -31,11 +31,18 @@ SQL function is required), converts to magnitudes client-side, saves parquet. Th
 ## `butler/` — Butler variant
 
 `02_ExtractObjectMagnitudes_Butler.ipynb` reuses the **same engine** as notebook 01
-(`libObjectCatalog.py`, imported via a relative path) with the eDP2 repo config:
-`Butler('dp2', collections='LSSTCam/DP2', skymap='lsst_cells_v2')`. Verify the repo
-alias and collection on the RSP (`butler.collections.query('*')`) — those strings
-are the only things to confirm; all cuts and the streaming/memory handling carry
-over unchanged.
+(`libObjectCatalog.py`, imported via a relative path); all cuts and the
+streaming/memory handling carry over unchanged.
+
+**Repo/collection names are site-dependent.** `dp2` is the alias on the **RSP**
+(`data.lsst.cloud`); **USDF uses different aliases** (in
+`/sdf/group/rubin/shared/data-repos.yaml`), so `Butler('dp2')` fails there. The
+notebook therefore **auto-discovers**: section 0 lists the repos known to your site
+(`Butler.get_known_repos()`), and section 2 tries `REPO_CANDIDATES`
+(`dp2`, `dp2_prep`, `embargo`, `main`), keeps the first that actually has DP2
+collections (matching `COLLECTION_GLOB="*DP2*"`), and auto-picks the DRP
+collection(s). Set `REPO` / `COLLECTIONS` explicitly to override. On USDF the repo
+is typically `dp2_prep` with a `LSSTCam/runs/DRP/DP2/...` collection.
 
 ## The magnitude cut (important)
 
